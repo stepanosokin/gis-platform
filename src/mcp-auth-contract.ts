@@ -2,6 +2,7 @@ export const mcpAuthorizationMetadata = '/.well-known/oauth-authorization-server
 export const mcpProtectedResource = '/.well-known/oauth-protected-resource/mcp';
 export const mcpAuthorizePath = '/account/oauth/authorize';
 export const mcpTokenPath = '/api/auth/oauth/token';
+export const mcpRevokePath = '/api/auth/oauth/revoke';
 export const mcpReadScope = 'mcp:read';
 export const mcpIdentityPath = '/internal/mcp/identity';
 export const mcpIdentityHeader = 'X-GIS-MCP-Identity';

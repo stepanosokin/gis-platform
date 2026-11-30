@@ -23,7 +23,8 @@ import { CliError } from './cli-result.js';
 import { authorizePersonalToken, listPersonalTokens, preparePersonalTokens, publicationBearer, revokePersonalToken,
   tokenLifetime, tokenNameLimit } from './personal-tokens.js';
 import { mcpIdentityHeader } from './mcp-auth-contract.js';
-import { mcpIdentityUser, mountMcpAuthorization, prepareMcpAuthorization } from './mcp-oauth.js';
+import { mcpIdentityUser, mountMcpAuthorization } from './mcp-oauth.js';
+import { prepareMcpAuthorization } from './mcp-oauth-store.js';
 
 interface Settings {
   origin: string;
@@ -39,6 +40,7 @@ interface Settings {
   managedFeatures?: boolean;
   publicationHealth?: Record<string, PublicationHealth>;
   mcpResource?: string;
+  mcpRevocation?: boolean;
   registrationEnabled?: boolean;
 }
 
@@ -177,7 +179,11 @@ function activeSession(session: Awaited<ReturnType<typeof readSession>>) {
 if (settings.mcpResource) {
   mountMcpAuthorization(app, pool, {
     resource: settings.mcpResource, secret: authSecret, registrationEnabled, featuresRoot: settings.featuresRoot,
-    readSessionUser: async (req) => activeSession(await readSession(req))?.user.id,
+    revocation: settings.mcpRevocation === true,
+    readSession: async (req) => {
+      const session = activeSession(await readSession(req));
+      return session ? { userId: session.user.id, sessionId: session.session.id } : undefined;
+    },
     readablePublications: async (userId) => {
       const reader = await readPublicationReader(pool, userId, administratorEmails);
       return [...publicationModes].flatMap(([id, mode]) => publicationAccess(mode, id, reader) === 200 ? [id] : []);

@@ -3,15 +3,16 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile, rename, writeFile } from 'node:fs/promises';
-import { get } from 'node:http';
+import { createServer, get } from 'node:http';
 import { dirname, join } from 'node:path';
 import { json } from 'node:stream/consumers';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { parse, stringify } from 'yaml';
 import { auth, cookieFrom, emailLink, register, request, session, signIn } from './access-client.mjs';
-import { connectMcp, connectModernMcp, mcpRequest, mcpVersion, modernMcpRequest } from './mcp-client.mjs';
-import { startMcpAuthorization } from '../dist/mcp-oauth-client.js';
+import { connectMcp, connectModernMcp, mcpRequest, mcpVersion, modernMcpRequest, responseMessage } from './mcp-client.mjs';
+import { McpOAuthReauthorizationError, McpOAuthUnavailableError, openMcpOAuthSession,
+  startMcpAuthorization } from '../dist/mcp-oauth-client.js';
 
 const gateway = process.env.GIS_TEST_PUBLIC_URL;
 const privateCollection = '/pygeoapi/features/collections/private-places';
@@ -32,6 +33,8 @@ test('MCP OAuth advertises the deployed issuer and exact resource through the pu
   assert.equal(metadata.issuer, gateway);
   assert.equal(metadata.authorization_endpoint, `${gateway}/account/oauth/authorize`);
   assert.equal(metadata.token_endpoint, `${gateway}/api/auth/oauth/token`);
+  assert.equal(metadata.revocation_endpoint, `${gateway}/api/auth/oauth/revoke`);
+  assert.deepEqual(metadata.grant_types_supported, ['authorization_code', 'refresh_token']);
   assert.deepEqual(metadata.code_challenge_methods_supported, ['S256']);
   assert.equal(metadata.authorization_response_iss_parameter_supported, true);
   assert.equal((await request('/internal/mcp/identity')).status, 404);
@@ -48,6 +51,233 @@ async function authorizeMcp(authorizationUrl, cookie, overrides = {}, origin = g
 }
 
 const featureCall = (publication_id) => ({ name: 'get_feature', arguments: { publication_id, feature_id: 'central' } });
+
+async function mcpGrant(email) {
+  await register(email, password);
+  const cookie = await signIn(email, password);
+  return mcpConsent(cookie);
+}
+
+async function mcpConsent(cookie) {
+  const flow = await startMcpAuthorization(`${gateway}/mcp`, callback);
+  const accepted = await authorizeMcp(flow.authorizationUrl, cookie);
+  assert.equal(accepted.status, 303);
+  return flow.exchange(accepted.headers.get('Location'));
+}
+
+function refreshMcp(token, fields = {}) {
+  return request('/api/auth/oauth/token', { method: 'POST', body: new URLSearchParams({
+    client_id: 'gis-platform-local', resource: `${gateway}/mcp`, grant_type: 'refresh_token', refresh_token: token, ...fields,
+  }) });
+}
+
+function readWithMcpToken(token, modern, publication = 'registered-places') {
+  return (modern ? modernMcpRequest : mcpRequest)(gateway, 'tools/call', {
+    id: 7, version: modern ? '2026-07-28' : mcpVersion, params: featureCall(publication), headers: bearer(token).headers,
+  });
+}
+
+async function assertMcpStatus(token, status, publication) {
+  for (const modern of [false, true]) {
+    const response = await readWithMcpToken(token, modern, publication);
+    assert.equal(response.status, status);
+    if (status === 401) {
+      assert.match(response.headers.get('WWW-Authenticate'), /error="invalid_token"/);
+      await response.body?.cancel();
+    } else {
+      assert.equal(JSON.parse(await responseMessage(response)).result.structuredContent.id, 'central');
+    }
+  }
+}
+
+test('MCP OAuth rotates the pair and revokes the grant when a spent refresh token is presented', async () => {
+  const initial = await mcpGrant('mcp-rotate@example.test');
+  assert.ok(initial.refresh_token, 'The authorization exchange should return a refresh token');
+  for (const [change, expected] of [
+    [{ client_id: 'foreign-client' }, 'invalid_client'],
+    [{ resource: gateway + '/other' }, 'invalid_target'],
+    [{ scope: 'write' }, 'invalid_scope'],
+  ]) {
+    const invalid = await refreshMcp(initial.refresh_token, change);
+    assert.equal(invalid.status, 400);
+    assert.equal((await invalid.json()).error, expected);
+  }
+  const refreshed = await refreshMcp(initial.refresh_token);
+  assert.equal(refreshed.status, 200);
+  const next = await refreshed.json();
+  assert.equal(next.expires_in, 900);
+  assert.ok(next.access_token !== initial.access_token && next.refresh_token !== initial.refresh_token);
+
+  await assertMcpStatus(initial.access_token, 401);
+  await assertMcpStatus(next.access_token, 200);
+  assert.equal((await (await refreshMcp(initial.refresh_token)).json()).error, 'invalid_grant');
+  await assertMcpStatus(next.access_token, 401);
+  assert.equal((await (await refreshMcp(next.refresh_token)).json()).error, 'invalid_grant');
+});
+
+test('MCP OAuth concurrent refreshes with one token cannot leave a usable pair', async () => {
+  const initial = await mcpGrant('mcp-rotate-race@example.test');
+  const responses = await Promise.all([refreshMcp(initial.refresh_token), refreshMcp(initial.refresh_token)]);
+  assert.deepEqual(responses.map(({ status }) => status).sort(), [200, 400]);
+  const next = await responses.find(({ ok }) => ok).json();
+  assert.equal((await responses.find(({ ok }) => !ok).json()).error, 'invalid_grant');
+  await assertMcpStatus(next.access_token, 401);
+  assert.equal((await (await refreshMcp(next.refresh_token)).json()).error, 'invalid_grant');
+});
+
+function oauthSql(statement) {
+  return compose('exec', '-T', 'postgres', 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'gis', '-d', 'gis', '-c', statement);
+}
+
+const tokenDigest = (token) => createHash('sha256').update(token).digest('base64url');
+
+// Advance the selected grant's clock only in the temporary PostgreSQL fixture.
+function ageMcpGrant(token, days) {
+  oauthSql(`UPDATE mcp_oauth_grant SET authorized_at = authorized_at - interval '${days} days',
+    refresh_until = refresh_until - interval '${days} days'
+    WHERE id = (SELECT grant_id FROM mcp_oauth_refresh WHERE hash = '${tokenDigest(token)}')`);
+}
+
+function expireMcpAccess(token) {
+  oauthSql(`UPDATE mcp_oauth_access SET expires_at = clock_timestamp() - interval '1 second' WHERE hash = '${tokenDigest(token)}'`);
+}
+
+test('MCP OAuth only extends refresh on rotation and caps the grant at 90 days from browser consent', async () => {
+  const idle = await mcpGrant('mcp-idle@example.test');
+  ageMcpGrant(idle.refresh_token, 29);
+  await assertMcpStatus(idle.access_token, 200);
+  ageMcpGrant(idle.refresh_token, 2);
+  assert.equal((await (await refreshMcp(idle.refresh_token)).json()).error, 'invalid_grant');
+
+  let current = await mcpGrant('mcp-max-age@example.test');
+  for (const days of [29, 29, 29]) {
+    ageMcpGrant(current.refresh_token, days);
+    const rotated = await refreshMcp(current.refresh_token);
+    assert.equal(rotated.status, 200);
+    current = await rotated.json();
+    await assertMcpStatus(current.access_token, 200);
+  }
+  ageMcpGrant(current.refresh_token, 4);
+  assert.equal((await (await refreshMcp(current.refresh_token)).json()).error, 'invalid_grant');
+});
+
+function oauthRead(client, modern) {
+  const version = modern ? '2026-07-28' : mcpVersion;
+  return client.read({
+    headers: {
+      Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json', 'MCP-Protocol-Version': version,
+      ...(modern && { 'Mcp-Method': 'tools/call', 'Mcp-Name': 'get_feature' }),
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: {
+      ...featureCall('registered-places'),
+      ...(modern && { _meta: { 'io.modelcontextprotocol/protocolVersion': version, 'io.modelcontextprotocol/clientCapabilities': {} } }),
+    } }),
+  });
+}
+
+test('MCP OAuth client shares one refresh across expired reads and retries each read once on both versions', async () => {
+  const pair = await mcpGrant('mcp-client-refresh@example.test');
+  const client = await openMcpOAuthSession(`${gateway}/mcp`, pair);
+  const withoutRefresh = await openMcpOAuthSession(`${gateway}/mcp`, { ...pair, refresh_token: undefined });
+  await assertMcpStatus(pair.access_token, 200);
+  expireMcpAccess(pair.access_token);
+  await assertMcpStatus(pair.access_token, 401);
+  await assert.rejects(oauthRead(withoutRefresh, true), McpOAuthReauthorizationError);
+
+  // A second refresh with the same token would revoke the grant instead of allowing all these reads.
+  const responses = await Promise.all([false, true, false, true].map((modern) => oauthRead(client, modern)));
+  for (const response of responses) {
+    assert.equal(response.status, 200);
+    assert.equal(JSON.parse(await responseMessage(response)).result.structuredContent.id, 'central');
+  }
+  assert.equal((await (await refreshMcp(pair.refresh_token)).json()).error, 'invalid_grant');
+  for (const modern of [false, true]) await assert.rejects(oauthRead(client, modern), McpOAuthReauthorizationError);
+});
+
+test('MCP OAuth client treats a dropped refresh as temporary and attempts only one retry', async (t) => {
+  let origin;
+  let reads = 0;
+  let refreshes = 0;
+  let challenge = 'Bearer error="insufficient_scope"';
+  let holdModernRead = false;
+  const slowResponse = Promise.withResolvers();
+  const authorizationServer = createServer((req, res) => {
+    const json = (value) => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
+    switch (req.url) {
+      case '/.well-known/oauth-protected-resource/mcp':
+        return json({ resource: origin + '/mcp', authorization_servers: [origin], scopes_supported: ['mcp:read'] });
+      case '/.well-known/oauth-authorization-server':
+        return json({ issuer: origin, authorization_endpoint: origin + '/authorize',
+          token_endpoint: origin + '/token', code_challenge_methods_supported: ['S256'] });
+      case '/token':
+        refreshes++;
+        if (refreshes === 1) return req.socket.destroy();
+        return json({ access_token: 'rotated-access', refresh_token: 'rotated-refresh', token_type: 'Bearer', expires_in: 900 });
+      case '/mcp':
+        reads++;
+        if (holdModernRead && req.headers['mcp-protocol-version'] === '2026-07-28') {
+          slowResponse.resolve(() => res.writeHead(401, { 'WWW-Authenticate': challenge }).end());
+          return;
+        }
+        return res.writeHead(401, { 'WWW-Authenticate': challenge }).end();
+      default:
+        return res.writeHead(404).end();
+    }
+  });
+  authorizationServer.listen(0, '127.0.0.1');
+  t.after(() => new Promise((resolve, reject) => authorizationServer.close((error) => error ? reject(error) : resolve())));
+  await once(authorizationServer, 'listening');
+  origin = `http://127.0.0.1:${authorizationServer.address().port}`;
+  const client = await openMcpOAuthSession(origin + '/mcp',
+    { access_token: 'initial-access', refresh_token: 'initial-refresh', token_type: 'Bearer', expires_in: 900 });
+  assert.equal((await oauthRead(client, true)).status, 401);
+  assert.deepEqual([reads, refreshes], [1, 0]);
+  challenge = 'Bearer error="invalid_token"';
+  holdModernRead = true;
+  const slowRead = assert.rejects(oauthRead(client, true), McpOAuthUnavailableError);
+  const release401 = await slowResponse.promise;
+  await assert.rejects(oauthRead(client, false), McpOAuthUnavailableError);
+  release401();
+  await slowRead;
+  assert.deepEqual([reads, refreshes], [3, 1]);
+  holdModernRead = false;
+  await assert.rejects(oauthRead(client, true), McpOAuthReauthorizationError);
+  assert.deepEqual([reads, refreshes], [5, 2]);
+});
+
+test('MCP OAuth revocation, blocking and password reset end protected reads on both versions', async () => {
+  const revoke = (pair) => request('/api/auth/oauth/revoke', { method: 'POST',
+    body: new URLSearchParams({ client_id: 'gis-platform-local', token: pair.refresh_token }),
+  });
+  const email = 'mcp-revoke@example.test';
+  const consent = await mcpGrant(email);
+  const cookie = await signIn(email, password);
+  const otherGrant = await mcpConsent(cookie);
+  await assertMcpStatus(consent.access_token, 200);
+  assert.equal((await revoke(consent)).status, 200);
+  assert.equal((await revoke(consent)).status, 200);
+  await assertMcpStatus(consent.access_token, 401);
+  await assertMcpStatus(otherGrant.access_token, 200);
+  assert.equal((await (await refreshMcp(consent.refresh_token)).json()).error, 'invalid_grant');
+
+  const blockedEmail = 'mcp-blocked@example.test';
+  const blocked = await mcpGrant(blockedEmail);
+  cli(['users', 'block', '--email', blockedEmail]);
+  await assertMcpStatus(blocked.access_token, 401);
+  cli(['users', 'unblock', '--email', blockedEmail]);
+  await assertMcpStatus(blocked.access_token, 401);
+  assert.equal((await (await refreshMcp(blocked.refresh_token)).json()).error, 'invalid_grant');
+
+  const resetEmail = 'mcp-reset@example.test';
+  const reset = await mcpGrant(resetEmail);
+  assert.equal((await auth('request-password-reset', { email: resetEmail })).status, 200);
+  const link = await emailLink(resetEmail, '/account/reset-password');
+  assert.equal((await auth('reset-password', {
+    token: new URL(link).searchParams.get('token'), newPassword: 'a-new-password-for-mcp-59',
+  })).status, 200);
+  await assertMcpStatus(reset.access_token, 401);
+  assert.equal((await (await refreshMcp(reset.refresh_token)).json()).error, 'invalid_grant');
+});
 
 test('MCP OAuth lets a browser-confirmed user read with current permissions on both versions', async () => {
   const flow = await startMcpAuthorization(`${gateway}/mcp`, callback);
@@ -1109,6 +1339,31 @@ test('the MCP catalog continues filtered pages against the current deployment on
     assert.deepEqual((await list(modern, next)).structuredContent, continued);
   } finally {
     cli(['config', 'apply', cli(['config', 'plan', '--rollback-to', currentVersion]).planId]);
+  }
+});
+
+test('MCP OAuth preserves an unpaired access token and keeps revocation disabled in an archived configuration', async () => {
+  const pair = await mcpGrant('mcp-legacy-access@example.test');
+  oauthSql(`UPDATE mcp_oauth_access SET grant_id = NULL WHERE hash = '${tokenDigest(pair.access_token)}'`);
+  const path = join(process.env.GIS_REVISION_DIR, 'access.json');
+  const current = await readFile(path, 'utf8');
+  const { mcpRevocation: _revocation, ...archived } = JSON.parse(current);
+  const recreate = () => compose('up', '-d', '--no-deps', '--force-recreate', '--wait', 'access');
+  try {
+    await writeFile(path, JSON.stringify(archived));
+    recreate();
+    const metadata = await (await request('/.well-known/oauth-authorization-server')).json();
+    assert.equal(metadata.revocation_endpoint, undefined);
+    const response = await request('/api/auth/oauth/revoke', {
+      method: 'POST', body: new URLSearchParams({ client_id: 'gis-platform-local', token: pair.access_token }),
+    });
+    assert.equal(response.status, 404);
+    await assertMcpStatus(pair.access_token, 200);
+    expireMcpAccess(pair.access_token);
+    await assertMcpStatus(pair.access_token, 401);
+  } finally {
+    await writeFile(path, current);
+    recreate();
   }
 });
 

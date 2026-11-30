@@ -24,7 +24,7 @@ import { healthUrl, publicationChecks, publicationHealth } from './publication-h
 import { GatewayTlsError, gatewayTlsFiles, gatewayTlsProbe, inspectGatewayTls } from './gateway-tls.js';
 import { hasMcp, mcpLoopbackBinds, mcpPublications, mcpReadPort, mcpUrl, type McpConfiguration } from './mcp-config.js';
 import { mcpAuthorizationMetadata, mcpAuthorizePath, mcpIdentityHeader, mcpProtectedResource,
-  mcpTokenPath } from './mcp-auth-contract.js';
+  mcpRevokePath, mcpTokenPath } from './mcp-auth-contract.js';
 import { builtInProviderId, builtInProviderRoot, hasGeoJson, hasProtocolMetadata, managedProviderRuns, needsMetadataService, pinnedImage,
   postgisConnectionsForProvider, postgisSecretName, postgisSource,
   providerBasePath, providerProtocols, providerRoot, providerRouteOwner, providerRoutes, providerServiceName as serviceName, publicationEntries, publicationRoot, publicationsForProvider,
@@ -326,14 +326,14 @@ ${staticPage('home', '/', 'platform-landing.html')}`;
 ` : '';
   const oauth = config.auth && mcpHost ? `
 	@mcpOAuth {
-		path ${mcpAuthorizationMetadata} ${mcpProtectedResource} ${mcpAuthorizePath} ${mcpTokenPath}${mcpHost}
+		path ${mcpAuthorizationMetadata} ${mcpProtectedResource} ${mcpAuthorizePath} ${mcpTokenPath} ${mcpRevokePath}${mcpHost}
 	}
 	handle @mcpOAuth {
 		reverse_proxy access:3000 {
 			import gis_public_headers
 		}
 	}
-	@mcpOAuthOtherHost path ${mcpAuthorizePath} ${mcpTokenPath}
+	@mcpOAuthOtherHost path ${mcpAuthorizePath} ${mcpTokenPath} ${mcpRevokePath}
 	handle @mcpOAuthOtherHost {
 		respond 404
 	}
@@ -828,6 +828,7 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
       origin: new URL(config.publicUrl).origin, featuresRoot: new URL(config.publicUrl).pathname,
       production: auth.mode === 'production', smtp,
       registrationEnabled: auth.registration_enabled, mcpResource: mcpResource ?? undefined,
+      ...(mcpResource && { mcpRevocation: true }),
       landing,
       publications: Object.fromEntries(publicationEntries(config).map(([id, { access }]) => [id, access])),
       publicationTitles: Object.fromEntries(publicationEntries(config).map(([id, { title }]) => [id, title])),
