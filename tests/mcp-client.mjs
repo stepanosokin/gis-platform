@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 
 export const mcpVersion = '2025-11-25';
+export const modernMcpVersion = '2026-07-28';
 
 export function mcpRequest(gateway, method, { id, params, version, session, headers } = {}) {
   return fetch(new URL('/mcp', gateway), {
@@ -16,6 +17,32 @@ export function mcpRequest(gateway, method, { id, params, version, session, head
   });
 }
 
+export function modernMcpRequest(gateway, method, { params, headers, version = modernMcpVersion } = {}) {
+  return mcpRequest(gateway, method, {
+    id: 1,
+    version,
+    headers: { 'Mcp-Method': method, ...(method === 'tools/call' && { 'Mcp-Name': params.name }), ...headers },
+    params: {
+      _meta: {
+        'io.modelcontextprotocol/protocolVersion': version,
+        'io.modelcontextprotocol/clientCapabilities': {},
+      },
+      ...params,
+    },
+  });
+}
+
+export async function responseMessage(response) {
+  const text = await response.text();
+  if (!response.headers.get('content-type')?.startsWith('text/event-stream')) return text;
+  for (const event of text.split(/\r?\n\r?\n/)) {
+    const data = event.split(/\r?\n/).filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trimStart()).join('\n');
+    if (data && Object.hasOwn(JSON.parse(data), 'id')) return data;
+  }
+  assert.fail('MCP response stream ended without a JSON-RPC response');
+}
+
 export function mcpInitialize(gateway, protocolVersion = mcpVersion) {
   return mcpRequest(gateway, 'initialize', { id: 1, params: {
     protocolVersion, capabilities: {}, clientInfo: { name: 'gis-test', version: '1' },
@@ -25,7 +52,7 @@ export function mcpInitialize(gateway, protocolVersion = mcpVersion) {
 export async function connectMcp(gateway) {
   const initialize = await mcpInitialize(gateway);
   assert.equal(initialize.status, 200);
-  assert.equal((await initialize.json()).result.protocolVersion, mcpVersion);
+  assert.equal(JSON.parse(await responseMessage(initialize)).result.protocolVersion, mcpVersion);
   const connection = { version: mcpVersion, session: initialize.headers.get('mcp-session-id') };
   const ready = await mcpRequest(gateway, 'notifications/initialized', connection);
   assert.equal(ready.status, 202);
@@ -34,7 +61,8 @@ export async function connectMcp(gateway) {
   return async (method, params, format = 'json') => {
     const response = await mcpRequest(gateway, method, { ...connection, id: ++id, params });
     assert.equal(response.status, 200);
-    if (format === 'text') return response.text();
-    return (await response.json()).result;
+    const message = await responseMessage(response);
+    if (format === 'text') return message;
+    return JSON.parse(message).result;
   };
 }

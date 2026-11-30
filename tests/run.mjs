@@ -72,7 +72,7 @@ async function runHttpTests() {
   const file = join(results, 'platform.yaml');
   const source = join(results, 'places.geojson');
   const fixture = join(root, 'examples/places.geojson');
-  const mcp = mode === '--smoke' || !mode;
+  const mcp = mode === '--smoke' || mode === '--mcp' || !mode;
   if (mcp) {
     writeFileSync(source, readFileSync(fixture, 'utf8').replace('"name": "Central"',
       '"name": "Central", "external_id": 9007199254740993'));
@@ -88,9 +88,11 @@ async function runHttpTests() {
   try {
     assert.equal(cli('apply', ['apply', plan.planId]).code, 'OK');
     if (mcp) {
-      console.log(run('test-mcp', process.execPath, ['--test', 'tests/mcp.test.mjs'], {
+      const filter = mode === '--mcp' && process.argv[3] ? [`--test-name-pattern=${process.argv[3]}`] : [];
+      console.log(run('test-mcp', process.execPath, ['--test', ...filter, 'tests/mcp.test.mjs'], {
         ...stackEnvironment, GIS_TEST_PUBLIC_URL: publicUrl,
       }));
+      if (mode === '--mcp') return;
       run('test-mcp-unbound', 'docker', ['compose', 'run', '--rm', '--no-deps', '-T', '--entrypoint', 'sh', 'caddy', '-ec', `
         export XDG_CONFIG_HOME=/tmp/mcp-config XDG_DATA_HOME=/tmp/mcp-data
         caddy run --config /etc/caddy/gis/Caddyfile --adapter caddyfile &
@@ -406,6 +408,10 @@ if (mode === '--tls-standard') {
 }
 if (mode === '--qgis') {
   await runAccessTests('private', { qgis: true, desktopOnly: true });
+  process.exit(0);
+}
+if (mode === '--mcp') {
+  await runHttpTests();
   process.exit(0);
 }
 run('build-test-image', 'docker', ['build', '-f', 'tests/Dockerfile', '-t', image, '.']);

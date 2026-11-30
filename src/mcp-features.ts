@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { mcpReadPort, type McpConfiguration } from './mcp-config.js';
 
 // Node 24 preserves the source of JSON primitives. Keep exact numeric tokens on the MCP wire.
@@ -37,14 +37,14 @@ async function featureText(response: Response, publicUrl: URL) {
 export function registerFeaturesTool(server: McpServer, publications: McpConfiguration['publications']) {
   server.registerTool('get_feature', {
     description: 'Прочитать объект GeoJSON по ID в публичной публикации OGC API — Features.',
-    inputSchema: {
+    inputSchema: z.object({
       publication_id: z.string().min(1),
       feature_id: z.union([z.string().min(1).refine((id) => id !== '.' && id !== '..'),
         z.number().refine((id) => !Number.isInteger(id) || Number.isSafeInteger(id), 'Передайте длинный числовой ID строкой')]),
-    },
+    }),
     outputSchema: feature,
     annotations: { readOnlyHint: true },
-  }, async ({ publication_id, feature_id }, { signal }) => {
+  }, async ({ publication_id, feature_id }, { mcpReq: { signal } }) => {
     const publication = publications.find(({ id }) => id === publication_id);
     if (!publication) throw new Error('Публикация не найдена');
 

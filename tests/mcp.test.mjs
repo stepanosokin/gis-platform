@@ -1,9 +1,81 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { connectMcp, mcpInitialize, mcpRequest, mcpVersion } from './mcp-client.mjs';
+import { connectMcp, mcpInitialize, mcpRequest, mcpVersion, modernMcpRequest, responseMessage } from './mcp-client.mjs';
 
 const gateway = process.env.GIS_TEST_PUBLIC_URL;
+
+test('MCP 2026-07-28 discovers both supported revisions through the public gateway', async () => {
+  const response = await modernMcpRequest(gateway, 'server/discover');
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.has('mcp-session-id'), false);
+  const { result } = await response.json();
+  assert.equal(result.resultType, 'complete');
+  assert.deepEqual([...result.supportedVersions].sort(), ['2025-11-25', '2026-07-28']);
+  assert.ok(result.capabilities.tools);
+  assert.ok(Number.isInteger(result.ttlMs) && result.ttlMs >= 0);
+  assert.ok(['public', 'private'].includes(result.cacheScope));
+});
+
+test('MCP 2026-07-28 lists tools and reads Features without opening a session', async () => {
+  const request = async (method, params) => {
+    const response = await modernMcpRequest(gateway, method, { params });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.has('mcp-session-id'), false);
+    const text = await responseMessage(response);
+    const { id, result } = JSON.parse(text);
+    assert.equal(id, 1);
+    assert.equal(result.resultType, 'complete');
+    return { result, text };
+  };
+  const read = (feature_id) => request('tools/call', {
+    name: 'get_feature', arguments: { publication_id: 'places', feature_id },
+  });
+  const { result, text } = await read('central');
+  const { id, geometry, properties } = result.structuredContent;
+  assert.equal(id, 'central');
+  assert.deepEqual(geometry, { type: 'Point', coordinates: [37.62, 55.75] });
+  assert.equal(properties.name, 'Central');
+  assert.match(text, /"structuredContent":\{.*"external_id":9007199254740993\b/);
+
+  const { result: listed } = await request('tools/list');
+  assert.ok(Number.isInteger(listed.ttlMs) && listed.ttlMs >= 0);
+  assert.ok(['public', 'private'].includes(listed.cacheScope));
+  const legacy = await connectMcp(gateway);
+  assert.deepEqual(listed.tools, (await legacy('tools/list')).tools);
+  const catalog = await request('tools/call', { name: 'list_publications' });
+  assert.deepEqual(catalog.result.structuredContent.publications.map(({ id }) => id), ['places']);
+  const { result: missing } = await read('missing');
+  assert.equal(missing.isError, true);
+  assert.match(missing.content[0].text, /Объект не найден/);
+});
+
+test('MCP 2026-07-28 rejects inconsistent request metadata and unsupported versions', async () => {
+  const cases = [
+    ['tools/list', { headers: { 'Mcp-Protocol-Version': mcpVersion } }, -32020],
+    ['tools/list', { headers: { 'Mcp-Method': 'server/discover' } }, -32020],
+    ['tools/call', { params: { name: 'get_feature' }, headers: { 'Mcp-Name': 'list_publications' } }, -32020],
+    ['tools/list', { params: { _meta: {} } }, -32602],
+    ['tools/list', { version: '2099-01-01' }, -32022],
+  ];
+  for (const [method, options, code] of cases) {
+    const response = await modernMcpRequest(gateway, method, options);
+    assert.equal(response.status, 400);
+    const { error } = await response.json();
+    assert.equal(error.code, code);
+    if (code === -32022) {
+      assert.deepEqual(error.data, { requested: '2099-01-01', supported: ['2026-07-28', '2025-11-25'] });
+    }
+  }
+  const withoutHeaders = await mcpRequest(gateway, 'tools/list', {
+    id: 1, params: { _meta: {
+      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+      'io.modelcontextprotocol/clientCapabilities': {},
+    } },
+  });
+  assert.equal(withoutHeaders.status, 400);
+  assert.equal((await withoutHeaders.json()).error.code, -32020);
+});
 
 test('the applied deployment lets an anonymous MCP client discover and read a public feature', async () => {
   const request = await connectMcp(gateway);
@@ -34,7 +106,7 @@ test('an MCP client that only supports an unknown version cannot continue on tha
   const unsupported = '2099-01-01';
   const initialize = await mcpInitialize(gateway, unsupported);
   assert.equal(initialize.status, 200);
-  assert.equal((await initialize.json()).result.protocolVersion, mcpVersion);
+  assert.equal(JSON.parse(await responseMessage(initialize)).result.protocolVersion, mcpVersion);
   const response = await mcpRequest(gateway, 'tools/list', { id: 2, version: unsupported });
   assert.equal(response.status, 400);
   assert.ok((await response.json()).error);
