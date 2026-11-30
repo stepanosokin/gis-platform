@@ -435,7 +435,7 @@ export function parseFeaturesConfig(yaml: string, directory: string): FeaturesCo
   const builtIn = providers.find(([, provider]) => !Object.hasOwn(provider, 'image'));
   const builtInRoot = `/${builtInPygeoapiApi.public_prefix}`;
   const prefixes = new Set<string>();
-  const reservedRoots = ['/account', '/api', '/internal'];
+  const reservedRoots = ['/account', '/api', '/internal', '/mcp'];
   const postgisReaders = new Map<string, Set<string>>();
   for (const publication of Object.values(config.publications)) {
     const source = config.sources[publication.source];

@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { test } from 'node:test';
 import { auth, cookieFrom, emailLink, register, request, session, signIn } from './access-client.mjs';
+import { connectMcp } from './mcp-client.mjs';
 
 const gateway = process.env.GIS_TEST_PUBLIC_URL;
 
@@ -358,6 +359,12 @@ test('the public HTTPS address is independent of the gateway port', async (t) =>
   assert.equal(diagnostics.tls.state, 'ready');
 
   forwarding = true;
+  assert.equal(cliResult(['mcp', 'url']).data.url, `${publicOrigin}/mcp`);
+  const mcp = await connectMcp(publicOrigin);
+  const feature = await mcp('tools/call', {
+    name: 'get_feature', arguments: { publication_id: 'places', feature_id: 'central' },
+  });
+  assert.equal(feature.structuredContent.id, 'central');
   const collectionUrl = `${publicOrigin}/pygeoapi/features/collections/places`;
   const metadata = await document(`${collectionUrl}?f=json`, undefined, { Connection: 'close' });
   const items = metadata.links.find(({ rel, type }) => rel === 'items' && type === 'application/geo+json');

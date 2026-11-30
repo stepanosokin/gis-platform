@@ -70,7 +70,13 @@ async function runHttpTests() {
   run('build-host-cli', process.execPath, ['node_modules/typescript/bin/tsc']);
   const port = await freePort();
   const file = join(results, 'platform.yaml');
-  copyFileSync(join(root, 'examples/places.geojson'), join(results, 'places.geojson'));
+  const source = join(results, 'places.geojson');
+  const fixture = join(root, 'examples/places.geojson');
+  const mcp = mode === '--smoke' || !mode;
+  if (mcp) {
+    writeFileSync(source, readFileSync(fixture, 'utf8').replace('"name": "Central"',
+      '"name": "Central", "external_id": 9007199254740993'));
+  } else copyFileSync(fixture, source);
   const config = readFileSync(join(root, 'examples/features.yaml'), 'utf8');
   writeFileSync(file, config.replace('port: 8080', `port: ${port}`));
   assert.equal(cli('validate', ['validate', file]).code, 'OK');
@@ -81,7 +87,19 @@ async function runHttpTests() {
 
   try {
     assert.equal(cli('apply', ['apply', plan.planId]).code, 'OK');
-    if (mode !== '--versions' && mode !== '--providers') {
+    if (mcp) {
+      console.log(run('test-mcp', process.execPath, ['--test', 'tests/mcp.test.mjs'], {
+        ...stackEnvironment, GIS_TEST_PUBLIC_URL: publicUrl,
+      }));
+      run('test-mcp-unbound', 'docker', ['compose', 'run', '--rm', '--no-deps', '-T', '--entrypoint', 'sh', 'caddy', '-ec', `
+        export XDG_CONFIG_HOME=/tmp/mcp-config XDG_DATA_HOME=/tmp/mcp-data
+        caddy run --config /etc/caddy/gis/Caddyfile --adapter caddyfile &
+        for attempt in 1 2 3 4 5; do
+          if wget -q -O /dev/null http://127.0.0.1/; then break; fi
+          sleep 1
+        done
+        wget -S -O /dev/null --header='Host: localhost' http://127.0.0.1/mcp 2>&1 | grep 'HTTP/1.1 404'
+      `], { ...stackEnvironment, GIS_PUBLIC_BIND: '', GIS_REVISION_DIR: join(stackEnvironment.GIS_STATE_DIR, 'plans', plan.planId) });
       const testFilter = mode === '--smoke' ? ['--test-name-pattern=^the applied'] : [];
       console.log(run('test-http', 'docker', [
         'run', '--rm', ...containerUser, ...resultsMount, '--network', `${project}_default`,

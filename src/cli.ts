@@ -3,7 +3,8 @@ import { realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { publicationEntries, readFeaturesConfig } from './config.js';
-import { configurationDoctor, configurationStatus, createDraftPlan, createPlan, lockDraft, planRollback } from './plans.js';
+import { configurationDoctor, configurationStatus, createDraftPlan, createPlan, lockDraft, planRollback,
+  withConfirmedConfiguration } from './plans.js';
 import { editDraft } from './config-draft.js';
 import type { ApplyReply } from './apply-worker.js';
 import { CliError } from './cli-result.js';
@@ -14,6 +15,8 @@ import { mapLibreFiles } from './maplibre-style.js';
 import { runBackupCommand } from './backup.js';
 import { providerInventory, publicationInventory, reportFilename, writeConfigurationDiagram } from './operator-inventory.js';
 import { writeUsersWorkbook, type ReportUser } from './users-workbook.js';
+import { compose } from './features-stack.js';
+import { hasMcp, mcpLoopbackBinds, mcpUrl } from './mcp-config.js';
 
 const arguments_ = process.argv.slice(2);
 const json = arguments_.includes('--json');
@@ -26,6 +29,24 @@ function success(code: string, data: Record<string, unknown>, message: string) {
 }
 
 async function main() {
+  if (group === 'mcp') {
+    if (command !== 'url' || argument !== undefined) throw new CliError('INVALID_INPUT', 2, 'Usage: mcp url [--json]');
+    const data = await withConfirmedConfiguration(async ({ current, currentRevision }) => {
+      const url = mcpUrl(current.config);
+      if (!url || !await hasMcp(currentRevision.directory)) {
+        throw new CliError('NOT_FOUND', 3, 'MCP requires an applied configuration with HTTPS or loopback HTTP.');
+      }
+      if (url.startsWith('http:')) {
+        const port = await compose(current.config, currentRevision.directory, 'port', 'caddy', '80');
+        if (!mcpLoopbackBinds.includes(port.trim().replace(/:\d+$/, ''))) {
+          throw new CliError('NOT_FOUND', 3, 'HTTP MCP requires a loopback port binding for Caddy.');
+        }
+      }
+      return { url };
+    });
+    success('OK', data, data.url);
+    return;
+  }
   if (group === 'users' && command === 'list' && argument === '--xlsx') {
     if (extra.length !== 1) throw new CliError('INVALID_INPUT', 2, 'Usage: users list [--xlsx <file.xlsx>] [--json]');
     const file = reportFilename(extra[0]!, '.xlsx');

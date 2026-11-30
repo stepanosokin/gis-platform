@@ -22,6 +22,7 @@ import { dggsConfig, dggsDataRoute, dggsDepthPattern, dggsDepthQueryPattern, dgg
   dggsSnapshotPath, dggsZoneParameters, runDggs } from './dggs-profile.js';
 import { healthUrl, publicationChecks, publicationHealth } from './publication-health.js';
 import { GatewayTlsError, gatewayTlsFiles, gatewayTlsProbe, inspectGatewayTls } from './gateway-tls.js';
+import { hasMcp, mcpLoopbackBinds, mcpPublications, mcpReadPort, mcpUrl, type McpConfiguration } from './mcp-config.js';
 import { builtInProviderId, builtInProviderRoot, hasGeoJson, hasProtocolMetadata, managedProviderRuns, needsMetadataService, pinnedImage,
   postgisConnectionsForProvider, postgisSecretName, postgisSource,
   providerBasePath, providerProtocols, providerRoot, providerRouteOwner, providerRoutes, providerServiceName as serviceName, publicationEntries, publicationRoot, publicationsForProvider,
@@ -299,14 +300,28 @@ http://:80 {
   const instanceRoot = builtInProviderRoot(config);
   const instancePage = instanceRoot
     ? staticPage('builtInProvider', `${instanceRoot} ${instanceRoot}/`, 'built-in-provider.html') : '';
+  const mcp = mcpUrl(config) ? `
+	@mcp {
+		path /mcp
+		host ${hostname}${protocol === 'http:' ? `
+		vars {env.GIS_PUBLIC_BIND} ${mcpLoopbackBinds.join(' ')}` : ''}
+	}
+	handle @mcp {
+		reverse_proxy mcp:3000 {
+			import gis_public_headers
+			header_up -Authorization
+			header_up -Cookie
+		}
+	}
+` : '';
   const managed = config.providers && managedGatewayRoutes(config, collectionRoute, featuresHtmlPolicy);
-  const routes = managed ? `${home}${accounts}${instancePage}\n${managed.routes}
+  const routes = managed ? `${mcp}${home}${accounts}${instancePage}\n${managed.routes}
 	handle {
 		header Cache-Control no-store
 		respond 404
 	}
 ` : `
-${home}${accounts}
+${mcp}${home}${accounts}
 ${metadataRoutes}
 ${config.auth ? publicationRoutes(protectedIds, false) + publicationRoutes(publicIds, true) : ''}
 	@features {
@@ -333,6 +348,35 @@ ${config.auth ? publicationRoutes(protectedIds, false) + publicationRoutes(publi
 		}
 	}
 `;
+  const switchingGate = `
+		@switching file {
+			root /etc/caddy/gis
+			try_files closed
+		}
+		header @switching Cache-Control no-store
+		header @switching Content-Type application/json
+		respond @switching \`{"code":"ServiceUnavailable"}\` 503`;
+  const mcpPaths = mcp ? mcpPublications(config).map(({ url }) => `${new URL(url).pathname}/items/*`) : [];
+  const mcpReadGateway = mcpPaths.length ? `
+http://:${mcpReadPort} {
+	@mcpPublicRead {
+		method GET
+		path ${mcpPaths.join(' ')}
+	}
+	route {
+${switchingGate}
+		request_header -Authorization
+		request_header -Cookie
+		handle @mcpPublicRead {
+			route {
+${routes}
+			}
+		}
+		respond 404
+	}
+${errors}
+}
+` : '';
   return `{
 	admin off${tlsOptions}
 	log {
@@ -356,13 +400,7 @@ ${site} {${certificate}
 ${journal}
 	route {
 		header -Strict-Transport-Security
-		@switching file {
-			root /etc/caddy/gis
-			try_files closed
-		}
-		header @switching Cache-Control no-store
-		header @switching Content-Type application/json
-		respond @switching \`{"code":"ServiceUnavailable"}\` 503
+${switchingGate}
 ${routes}
 	}
 ${errors}
@@ -376,6 +414,7 @@ ${routes}
 	}
 ${errors}
 }
+${mcpReadGateway}
 `;
 }
 
@@ -794,6 +833,10 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
   await writeFile(join(revisionDirectory, 'platform-landing.html'), landingPage(landing));
   const builtIn = landing.providers.find(({ url }) => url);
   if (builtIn) await writeFile(join(revisionDirectory, 'built-in-provider.html'), providerPage(builtIn));
+  if (mcpUrl(config)) {
+    const mcp: McpConfiguration = { origin: new URL(config.publicUrl).origin, publications: mcpPublications(config) };
+    await writeFile(join(revisionDirectory, 'mcp.json'), JSON.stringify(mcp));
+  }
   await writeFile(join(revisionDirectory, 'Caddyfile'), caddyConfig(config));
   if (config.providers) {
     await reuseManagedArtifacts(config, revisionDirectory, previous,
@@ -1404,6 +1447,7 @@ async function composeRevision({ config, directory: revisionDirectory, tlsFinger
     if (config.auth.cli) files.push(join(revisionDirectory, 'compose.admin.json'));
   }
   if (config.providers) files.push(join(revisionDirectory, 'compose.providers.json'));
+  if (await hasMcp(revisionDirectory)) files.push(composeFile('compose.mcp.yaml'));
   const tls = await gatewayTlsFiles(config, revisionDirectory, tlsFingerprint !== undefined);
   const { stdout } = await run('docker', ['compose', ...(project ? ['-p', project] : []),
     ...files.flatMap((file) => ['-f', file]), ...args], {
@@ -1619,18 +1663,18 @@ export async function publicationGrantRemoval({ config, directory }: Revision, p
   return committed === 't';
 }
 
-function stackServices(config: FeaturesConfig) {
+async function stackServices(config: FeaturesConfig, directory: string) {
   const providers = [
     ...(builtInProviderId(config) ? ['pygeoapi'] : []),
     ...Object.keys(config.providers ?? {}).filter((id) => managedProviderRuns(config, id)).map((id) => serviceName(config, id)),
   ];
   return [...providers, ...(config.auth ? ['access', 'postgres', ...(config.auth.mode === 'development' ? ['mailpit'] : [])] : []),
-    ...(needsMetadataService(config) ? ['metadata'] : [])];
+    ...(needsMetadataService(config) ? ['metadata'] : []), ...(await hasMcp(directory) ? ['mcp'] : [])];
 }
 
 export async function featuresStackRunning(config: FeaturesConfig, directory: string) {
   const running = (await compose(config, directory, 'ps', '--status', 'running', '--services')).trim().split(/\s+/);
-  return ['caddy', ...stackServices(config)].every((service) => running.includes(service));
+  return ['caddy', ...await stackServices(config, directory)].every((service) => running.includes(service));
 }
 
 export async function startFeaturesStack(revision: Revision, confirmed?: Revision) {
@@ -1651,7 +1695,7 @@ export async function startFeaturesStack(revision: Revision, confirmed?: Revisio
   }
   const confirmedMartin = new Set([...reusedProviders].filter((id) => config.providers?.[id]?.type === 'martin'));
   const optionalServices = [...confirmedMartin].map((id) => serviceName(config, id));
-  const requiredServices = stackServices(config).filter((service) => !optionalServices.includes(service));
+  const requiredServices = (await stackServices(config, revisionDirectory)).filter((service) => !optionalServices.includes(service));
   await composeRevision(revision, 'up', '-d', '--no-deps',
     ...(!requiredServices.length && !optionalServices.length ? ['--remove-orphans'] : []), 'caddy');
   if (!builtInProviderId(config)) await compose(config, revisionDirectory, 'rm', '-sf', 'pygeoapi');
@@ -1660,7 +1704,7 @@ export async function startFeaturesStack(revision: Revision, confirmed?: Revisio
   }
   if (requiredServices.length) {
     await compose(config, revisionDirectory, 'up', '-d', '--remove-orphans',
-      '--wait', '--wait-timeout', '65', ...(config.auth || config.providers ? ['--build'] : []), ...requiredServices);
+      '--wait', '--wait-timeout', '65', ...(config.auth || config.providers || requiredServices.includes('mcp') ? ['--build'] : []), ...requiredServices);
   }
 
   const collections = publicationEntries(config).map(([id, publication]) => ({

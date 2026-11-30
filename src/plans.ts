@@ -15,6 +15,7 @@ import { mapLibreFiles, mapLibreHashes, writeMapLibreFiles } from './maplibre-st
 import { statusSnapshot, type ActiveState, type ApplyResult } from './configuration-state.js';
 import { archiveGatewayTls, gatewayTlsFiles, gatewayTlsFingerprint, GatewayTlsError } from './gateway-tls.js';
 import { checkedYaml, draftFile, draftYaml, readDraftText, textDigest, workingYaml } from './config-draft.js';
+import { mcpUrl } from './mcp-config.js';
 
 interface Plan {
   planId: string;
@@ -37,7 +38,7 @@ const stateDirectory = resolve(process.env.GIS_STATE_DIR ??
 const legacyActiveFile = join(stateDirectory, 'active.json');
 const activeFile = join(stateDirectory, 'status', 'active.json');
 const planDirectory = (planId: string) => join(stateDirectory, 'plans', planId);
-const gatewayRevision = 2;
+const gatewayRevision = 3;
 
 function missing(error: unknown) {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT';
@@ -331,6 +332,7 @@ export async function createPlan(config: FeaturesConfig, yaml?: string,
       ...[...restarted].filter((id) => managedProviderRuns(config, id) || (current && managedProviderRuns(current, id)))
         .map((id) => providerServiceName(managedProviderRuns(config, id) ? config : current!, id)),
       ...(needsMetadataService(config) ? ['metadata'] : []),
+      ...(mcpUrl(config) || (current && mcpUrl(current)) ? ['mcp'] : []),
       ...(config.auth || current?.auth ? ['access'] : []),
       ...(current?.auth?.postgres_password_file !== config.auth?.postgres_password_file ? ['postgres'] : []),
       ...(mailPort(current) !== mailPort(config) ? ['mailpit'] : [])] : [],
@@ -421,8 +423,10 @@ function affectedRoutes(candidate: FeaturesConfig, current: FeaturesConfig | nul
   const versions = current ? [current, candidate] : [candidate];
   return [...new Set(versions.flatMap((config) => {
     const instanceRoot = builtInProviderRoot(config);
+    const mcp = mcpUrl(config);
     return [
       ...(instanceRoot ? [new URL(instanceRoot, config.publicUrl).href] : []),
+      ...(mcp ? [mcp] : []),
       config.publicUrl,
       `${config.publicUrl}/collections`,
       `${config.publicUrl}/openapi`,

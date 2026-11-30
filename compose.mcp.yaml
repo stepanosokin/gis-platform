@@ -1,0 +1,19 @@
+services:
+  mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile.access
+    command: [node, dist/mcp.js]
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/mcp').then(r => { if (r.status !== 405) process.exit(1) })"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    volumes:
+      - type: bind
+        source: ${GIS_REVISION_DIR:?GIS_REVISION_DIR is required}
+        target: /etc/gis
+        read_only: true
+        bind:
+          create_host_path: false

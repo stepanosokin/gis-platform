@@ -9,12 +9,27 @@ import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { parse, stringify } from 'yaml';
 import { auth, cookieFrom, emailLink, register, request, session, signIn } from './access-client.mjs';
+import { connectMcp } from './mcp-client.mjs';
 
 const gateway = process.env.GIS_TEST_PUBLIC_URL;
 const privateCollection = '/pygeoapi/features/collections/private-places';
 const items = `${privateCollection}/items/central?f=json`;
 const publicItems = '/pygeoapi/features/collections/places/items/central?f=json';
 const password = 'private-password-16';
+
+test('anonymous MCP hides a configured private publication from the catalog and from direct tool calls', async () => {
+  const mcp = await connectMcp(gateway);
+  const catalog = await mcp('tools/call', { name: 'list_publications' });
+  assert.deepEqual(catalog.structuredContent.publications.map(({ id }) => id), ['places']);
+  const read = (publication_id) => mcp('tools/call', {
+    name: 'get_feature', arguments: { publication_id, feature_id: 'central' },
+  });
+  const hidden = await read('private-places');
+  assert.equal(hidden.isError, true);
+  assert.match(hidden.content[0].text, /Публикация не найдена/);
+  assert.deepEqual(hidden, await read('unconfigured-places'));
+  assert.equal((await read('places')).structuredContent.id, 'central');
+});
 
 test('a signed-in user can create a named token and read a private publication with Bearer', async () => {
   const email = 'token-owner@example.test';
