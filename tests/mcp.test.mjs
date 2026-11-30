@@ -1,9 +1,54 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { connectMcp, mcpInitialize, mcpRequest, mcpVersion, modernMcpRequest, responseMessage } from './mcp-client.mjs';
+import { connectMcp, connectModernMcp, mcpInitialize, mcpRequest, mcpVersion, modernMcpRequest, responseMessage } from './mcp-client.mjs';
 
 const gateway = process.env.GIS_TEST_PUBLIC_URL;
+
+test('the public home page links to the configured MCP endpoint', async () => {
+  const response = await fetch(gateway);
+  assert.equal(response.status, 200);
+  assert.ok((await response.text()).includes(`<a href="${gateway}/mcp">MCP</a>`));
+  const otherHost = new URL(gateway);
+  otherHost.hostname = '127.0.0.1';
+  const unavailable = await fetch(otherHost);
+  assert.equal(unavailable.status, 200);
+  assert.doesNotMatch(await unavailable.text(), />MCP<\/a>/);
+  assert.equal((await fetch(new URL('/mcp', otherHost))).status, 404);
+});
+
+test('the MCP catalog searches and filters public publications through the gateway', async () => {
+  const request = await connectMcp(gateway);
+  const list = (args) => request('tools/call', { name: 'list_publications', arguments: args });
+  assert.deepEqual((await list({
+    query: 'PLACES', protocol: 'features', provider: 'file-features', operation: 'get_feature',
+  })).structuredContent, { publications: [{
+    id: 'places', title: 'Example places', protocol: 'features', provider: 'file-features',
+    url: `${gateway}/pygeoapi/features/collections/places`,
+  }] });
+  for (const args of [{ query: 'elsewhere' }, { protocol: 'maps' }, { provider: 'other' }, { operation: 'get_map' }]) {
+    assert.deepEqual((await list(args)).structuredContent, { publications: [] });
+  }
+});
+
+test('both MCP versions describe the same public publication and applicable tools', async () => {
+  const args = { name: 'describe_publication', arguments: { publication_id: 'places' } };
+  const legacy = await connectMcp(gateway);
+  const modern = connectModernMcp(gateway);
+  const described = (await legacy('tools/call', args)).structuredContent;
+  assert.deepEqual(described, {
+    id: 'places', title: 'Example places', protocol: 'features', provider: 'file-features',
+    url: `${gateway}/pygeoapi/features/collections/places`,
+    description: 'Three point features for the local publication example.',
+    protocol_metadata: {
+      bbox: [37, 55, 40, 58],
+      crs: ['http://www.opengis.net/def/crs/OGC/1.3/CRS84'],
+      items_url: `${gateway}/pygeoapi/features/collections/places/items?f=json`,
+    },
+    tools: ['get_feature'],
+  });
+  assert.deepEqual((await modern('tools/call', args)).structuredContent, described);
+});
 
 test('MCP 2026-07-28 discovers both supported revisions through the public gateway', async () => {
   const response = await modernMcpRequest(gateway, 'server/discover');

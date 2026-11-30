@@ -1,10 +1,12 @@
 import { builtInProviderId, builtInProviderRoot, configuredProviders, providerRouteOwner, providerRoutes, publicationEntries, publicationRoot, publicationUrl,
   type FeaturesConfig, type Publication } from './config.js';
 import { publicationAccess, type PublicationReader } from './publication-access.js';
+import { mcpUrl } from './mcp-config.js';
 
 export interface Landing {
   origin: string;
   accounts: boolean;
+  mcpUrl?: string | null;
   providers: { id: string; url?: string; pages: { protocol: string; url: string }[] }[];
   publications: { id: string; title: string; url: string; access: Publication['access'] }[];
 }
@@ -30,7 +32,7 @@ export function landingFor(config: FeaturesConfig): Landing {
     const path = route.protocol === 'dggs' ? `${root}/docs` : `${root}?f=html`;
     provider?.pages.push({ protocol: route.protocol, url: new URL(path, config.publicUrl).href });
   }
-  return { origin: new URL(config.publicUrl).origin, accounts: Boolean(config.auth), providers,
+  return { origin: new URL(config.publicUrl).origin, accounts: Boolean(config.auth), mcpUrl: mcpUrl(config), providers,
     publications: entries.map(([id, publication]) => ({ id, title: publication.title, access: publication.access,
       url: publicationUrl(config, id, publication) })) };
 }
@@ -41,7 +43,7 @@ const link = (url: string, label: string) => `<a href="${escapeHtml(url)}">${esc
 const list = (items: string[], empty: string) => items.length
   ? `<ul>${items.map((item) => `<li>${item}</li>`).join('')}</ul>` : `<p>${empty}</p>`;
 
-export function landingPage(landing: Landing, reader: PublicationReader | null = null) {
+export function landingPage(landing: Landing, reader: PublicationReader | null = null, showMcp = false) {
   const accounts = landing.accounts ? `<nav aria-label="Учётная запись">${link(new URL('/account/register', landing.origin).href, 'Регистрация')}
 ${link(new URL('/account/login', landing.origin).href, 'Вход')}</nav>` : '';
   const providers = list(landing.providers.map(({ id, url, pages }) => {
@@ -52,7 +54,8 @@ ${link(new URL('/account/login', landing.origin).href, 'Вход')}</nav>` : '';
   }), 'Экземпляров пока нет.');
   const publications = list(landing.publications.flatMap(({ id, title, url, access }) =>
     publicationAccess(access, id, reader) === 200 ? [link(url, title)] : []), 'Доступных публикаций пока нет.');
-  return page('GIS Platform', `${accounts}<section><h2>Сервис-провайдеры</h2>${providers}</section>
+  const mcp = showMcp && landing.mcpUrl ? `<p>${link(landing.mcpUrl, 'MCP')}</p>` : '';
+  return page('GIS Platform', `${accounts}${mcp}<section><h2>Сервис-провайдеры</h2>${providers}</section>
 <section><h2>Публикации</h2>${publications}</section>`);
 }
 

@@ -207,7 +207,8 @@ async function publicationReader(req: Request, res: Response, publication?: read
 app.get('/', async (req, res) => {
   if (!settings.landing) return res.sendStatus(404);
   const reader = await publicationReader(req, res).then((identity) => identity.reader, () => null);
-  res.set('Content-Security-Policy', landingPolicy).type('html').send(landingPage(settings.landing, reader));
+  res.set('Content-Security-Policy', landingPolicy).type('html')
+    .send(landingPage(settings.landing, reader, req.get('X-GIS-MCP-Available') === 'true'));
 });
 
 async function requireActiveSession(req: Request, res: Response, next: NextFunction) {

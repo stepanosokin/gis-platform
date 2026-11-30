@@ -2,10 +2,20 @@ import { readFile } from 'node:fs/promises';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createMcpHandler, McpServer, ProtocolErrorCode } from '@modelcontextprotocol/server';
 import express from 'express';
-import type { McpConfiguration } from './mcp-config.js';
+import { readFeaturesConfig } from './config.js';
+import { mcpPublications, type McpConfiguration } from './mcp-config.js';
+import { registerCatalogTools } from './mcp-catalog.js';
 import { registerFeaturesTool } from './mcp-features.js';
 
-const { origin, publications } = JSON.parse(await readFile('/etc/gis/mcp.json', 'utf8')) as McpConfiguration;
+const settings = JSON.parse(await readFile('/etc/gis/mcp.json', 'utf8')) as
+  McpConfiguration | { origin: string; catalogVersion?: undefined };
+const { origin } = settings;
+// Recovery can start a revision prepared before the catalog was introduced.
+const publications = settings.catalogVersion === undefined
+  ? mcpPublications((await readFeaturesConfig('/etc/gis/platform.yaml')).config)
+  : settings.publications;
+publications.sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
+const features = publications.filter(({ protocol }) => protocol === 'features');
 const app = express();
 app.disable('x-powered-by');
 app.use((_req, res, next) => {
@@ -20,14 +30,8 @@ const handler = createMcpHandler(({ era }) => {
     capabilities: { tools: {} },
     supportedProtocolVersions: era === 'legacy' ? [legacyVersion] : supportedVersions,
   });
-  server.registerTool('list_publications', {
-    description: 'Перечислить публичные публикации OGC API — Features.',
-    annotations: { readOnlyHint: true },
-  }, () => {
-    const result = { publications };
-    return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
-  });
-  if (publications.length) registerFeaturesTool(server, publications);
+  registerCatalogTools(server, publications);
+  if (features.length) registerFeaturesTool(server, features);
   return server;
 });
 

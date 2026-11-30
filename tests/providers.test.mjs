@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { parse, stringify } from 'yaml';
+import { connectMcp } from './mcp-client.mjs';
 
 const run = promisify(execFile);
 const file = process.env.GIS_TEST_CONFIG;
@@ -79,6 +80,15 @@ test('explicit provider prefixes isolate publications moved from the built-in in
   config.publications['other-places'] = legacy;
   config.publications['archive-places'] = { ...legacy, provider: 'provider-pygeoapi-archive' };
   const plan = await applyConfig(config);
+  const mcp = await connectMcp(gateway);
+  const list = (args) => mcp('tools/call', { name: 'list_publications', arguments: args });
+  const { publications } = (await list({ protocol: 'features' })).structuredContent;
+  assert.deepEqual(publications.map(({ id, provider, url }) => [id, provider, url]), [
+    ['archive-places', 'provider-pygeoapi-archive', gateway + '/provider-pygeoapi-archive/features/collections/archive-places'],
+    ['other-places', legacy.provider, gateway + builtInFeatures + '/collections/other-places'],
+    ['places', 'provider-pygeoapi', gateway + '/combined/features/collections/places'],
+  ]);
+  assert.deepEqual((await list({ provider: 'provider-pygeoapi' })).structuredContent.publications, [publications[2]]);
   const moved = plan.publications.find(({ publicationId }) => publicationId === 'places');
   assert.equal(moved.previousUrl, gateway + builtInFeatures + '/collections/places');
   assert.equal(moved.newUrl, gateway + '/combined/features/collections/places');

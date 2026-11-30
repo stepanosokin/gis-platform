@@ -8,6 +8,8 @@ export function mcpRequest(gateway, method, { id, params, version, session, head
     method: 'POST',
     headers: {
       Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json',
+      // Some calls immediately follow a config apply that recreates Caddy.
+      Connection: 'close',
       ...(session && { 'MCP-Session-Id': session }),
       ...(version && { 'MCP-Protocol-Version': version }),
       ...headers,
@@ -30,6 +32,16 @@ export function modernMcpRequest(gateway, method, { params, headers, version = m
       ...params,
     },
   });
+}
+
+export function connectModernMcp(gateway) {
+  return async (method, params) => {
+    const response = await modernMcpRequest(gateway, method, { params });
+    assert.equal(response.status, 200);
+    const { result } = JSON.parse(await responseMessage(response));
+    assert.equal(result.resultType, 'complete');
+    return result;
+  };
 }
 
 export async function responseMessage(response) {

@@ -371,9 +371,13 @@ node dist/cli.js doctor --json
 node dist/cli.js mcp url
 ```
 
-Выберите в MCP-клиенте транспорт Streamable HTTP и укажите полученный URL. Например, для `server.public_url: https://gis.example.org:9443` CLI вернёт `https://gis.example.org:9443/mcp`. Без `server.public_url` адрес вычисляется по настройкам шлюза. Для локальной работы можно использовать `http://localhost:8081/mcp` с привязкой `GIS_PUBLIC_BIND=127.0.0.1`. Для внешнего доступа настройте [HTTPS](#внешний-http-и-https).
+Выберите в MCP-клиенте транспорт Streamable HTTP и укажите полученный URL. Ссылка «MCP» на главной странице платформы ведёт на тот же адрес. Например, для `server.public_url: https://gis.example.org:9443` CLI вернёт `https://gis.example.org:9443/mcp`. Без `server.public_url` адрес вычисляется по настройкам шлюза. Для локальной работы можно использовать `http://localhost:8081/mcp` с привязкой `GIS_PUBLIC_BIND=127.0.0.1`. Для внешнего доступа настройте [HTTPS](#внешний-http-и-https).
 
-Один URL обслуживает MCP `2025-11-25` и `2026-07-28`. В основном сценарии клиент согласует `2025-11-25` через `initialize`, отправляет `notifications/initialized` и получает список инструментов через `tools/list`. Вызовите `list_publications`, чтобы узнать ID публичной Features-публикации, затем `get_feature` с `publication_id: places` и `feature_id: central`, чтобы получить объект из примера GeoJSON. Этот сценарий доступен и при выключенной авторизации.
+Один URL обслуживает MCP `2025-11-25` и `2026-07-28`. В основном сценарии клиент согласует `2025-11-25` через `initialize`, отправляет `notifications/initialized` и получает список инструментов через `tools/list`.
+
+Вызовите `list_publications` для поиска по названию (`query`) и фильтрации по протоколу (`protocol`), ID экземпляра (`provider`) или имени инструмента (`operation`). Каталог выдаёт записи по ID, по 20 за вызов. Параметр `limit` принимает значения от 1 до 100. Для следующей страницы передайте только `cursor` со значением из `next_cursor`.
+
+Вызовите `describe_publication` с `publication_id`, чтобы получить описание, метаданные протокола и имена доступных инструментов чтения. Для примера GeoJSON вызовите `get_feature` с `publication_id: places` и `feature_id: central`. Анонимный каталог и чтение публичных публикаций работают и при выключенной авторизации.
 
 Для `2026-07-28` каждый запрос передаёт версию и возможности клиента в `params._meta`, а также заголовки Streamable HTTP. `server/discover` показывает обе поддерживаемые версии. Можно сразу вызвать `tools/list` или известный `tools/call`. Инициализация и ID сеанса не нужны.
 
@@ -398,6 +402,8 @@ mcp_request() {
 mcp_request server/discover ''
 mcp_request tools/list ''
 mcp_request tools/call '"name":"list_publications",' -H 'Mcp-Name: list_publications'
+mcp_request tools/call '"name":"describe_publication","arguments":{"publication_id":"places"},' \
+  -H 'Mcp-Name: describe_publication'
 mcp_request tools/call '"name":"get_feature","arguments":{"publication_id":"places","feature_id":"central"},' \
   -H 'Mcp-Name: get_feature'
 ```

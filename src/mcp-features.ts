@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/server';
-import { mcpReadPort, type McpConfiguration } from './mcp-config.js';
+import { getFeatureTool, mcpReadPort, type McpConfiguration } from './mcp-config.js';
 
 // Node 24 preserves the source of JSON primitives. Keep exact numeric tokens on the MCP wire.
 const exactJson = JSON as unknown as {
@@ -35,7 +35,7 @@ async function featureText(response: Response, publicUrl: URL) {
 }
 
 export function registerFeaturesTool(server: McpServer, publications: McpConfiguration['publications']) {
-  server.registerTool('get_feature', {
+  server.registerTool(getFeatureTool, {
     description: 'Прочитать объект GeoJSON по ID в публичной публикации OGC API — Features.',
     inputSchema: z.object({
       publication_id: z.string().min(1),

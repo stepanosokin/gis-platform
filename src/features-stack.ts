@@ -271,10 +271,10 @@ http://:80 {
 		}
 	}
 ` : '';
-  const staticPage = (matcher: string, paths: string, filename: string) => `
+  const staticPage = (matcher: string, paths: string, filename: string, condition = '') => `
 	@${matcher} {
 		method GET HEAD
-		path ${paths}
+		path ${paths}${condition}
 	}
 	handle @${matcher} {
 		header Cache-Control no-store
@@ -285,7 +285,14 @@ http://:80 {
 		file_server
 	}
 `;
-  const home = `${config.auth ? `
+  const mcpHost = mcpUrl(config) ? `
+		host ${hostname}${protocol === 'http:' ? `
+		vars {env.GIS_PUBLIC_BIND} ${mcpLoopbackBinds.join(' ')}` : ''}` : '';
+  const home = `${config.auth && mcpHost ? `
+	@mcpHost {${mcpHost}
+	}
+	vars @mcpHost gis_mcp_available true
+` : ''}${config.auth ? `
 	@personalHome {
 		method GET HEAD
 		path /
@@ -294,17 +301,17 @@ http://:80 {
 	handle @personalHome {
 		reverse_proxy access:3000 {
 			import gis_public_headers
+			header_up X-GIS-MCP-Available {http.vars.gis_mcp_available}
 		}
 	}
-` : ''}${staticPage('home', '/', 'platform-landing.html')}`;
+` : ''}${mcpHost ? staticPage('mcpHome', '/', 'platform-landing-mcp.html', mcpHost) : ''}
+${staticPage('home', '/', 'platform-landing.html')}`;
   const instanceRoot = builtInProviderRoot(config);
   const instancePage = instanceRoot
     ? staticPage('builtInProvider', `${instanceRoot} ${instanceRoot}/`, 'built-in-provider.html') : '';
-  const mcp = mcpUrl(config) ? `
+  const mcp = mcpHost ? `
 	@mcp {
-		path /mcp
-		host ${hostname}${protocol === 'http:' ? `
-		vars {env.GIS_PUBLIC_BIND} ${mcpLoopbackBinds.join(' ')}` : ''}
+		path /mcp${mcpHost}
 	}
 	handle @mcp {
 		reverse_proxy mcp:3000 {
@@ -356,7 +363,8 @@ ${config.auth ? publicationRoutes(protectedIds, false) + publicationRoutes(publi
 		header @switching Cache-Control no-store
 		header @switching Content-Type application/json
 		respond @switching \`{"code":"ServiceUnavailable"}\` 503`;
-  const mcpPaths = mcp ? mcpPublications(config).map(({ url }) => `${new URL(url).pathname}/items/*`) : [];
+  const mcpPaths = mcp ? mcpPublications(config).filter(({ protocol }) => protocol === 'features')
+    .map(({ url }) => `${new URL(url).pathname}/items/*`) : [];
   const mcpReadGateway = mcpPaths.length ? `
 http://:${mcpReadPort} {
 	@mcpPublicRead {
@@ -834,7 +842,10 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
   const builtIn = landing.providers.find(({ url }) => url);
   if (builtIn) await writeFile(join(revisionDirectory, 'built-in-provider.html'), providerPage(builtIn));
   if (mcpUrl(config)) {
-    const mcp: McpConfiguration = { origin: new URL(config.publicUrl).origin, publications: mcpPublications(config) };
+    await writeFile(join(revisionDirectory, 'platform-landing-mcp.html'), landingPage(landing, null, true));
+    const mcp: McpConfiguration = {
+      origin: new URL(config.publicUrl).origin, catalogVersion: 1, publications: mcpPublications(config),
+    };
     await writeFile(join(revisionDirectory, 'mcp.json'), JSON.stringify(mcp));
   }
   await writeFile(join(revisionDirectory, 'Caddyfile'), caddyConfig(config));

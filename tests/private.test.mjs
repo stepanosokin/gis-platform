@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { parse, stringify } from 'yaml';
 import { auth, cookieFrom, emailLink, register, request, session, signIn } from './access-client.mjs';
-import { connectMcp, modernMcpRequest, responseMessage } from './mcp-client.mjs';
+import { connectMcp, connectModernMcp } from './mcp-client.mjs';
 
 const gateway = process.env.GIS_TEST_PUBLIC_URL;
 const privateCollection = '/pygeoapi/features/collections/private-places';
@@ -18,14 +18,11 @@ const publicItems = '/pygeoapi/features/collections/places/items/central?f=json'
 const password = 'private-password-16';
 
 test('anonymous MCP hides a configured private publication from the catalog and from direct tool calls', async () => {
-  const modern = async (method, params) => {
-    const response = await modernMcpRequest(gateway, method, { params });
-    assert.equal(response.status, 200);
-    const { result } = JSON.parse(await responseMessage(response));
-    assert.equal(result.resultType, 'complete');
-    return result;
-  };
-  for (const mcp of [await connectMcp(gateway), modern]) {
+  const home = await request('/', { headers: { Cookie: 'gis.session_token=invalid' } });
+  assert.equal(home.status, 200);
+  assert.ok((await home.text()).includes(`<a href="${gateway}/mcp">MCP</a>`));
+
+  for (const mcp of [await connectMcp(gateway), connectModernMcp(gateway)]) {
     const catalog = await mcp('tools/call', { name: 'list_publications' });
     assert.deepEqual(catalog.structuredContent.publications.map(({ id }) => id), ['places']);
     const read = (publication_id) => mcp('tools/call', {
@@ -36,6 +33,13 @@ test('anonymous MCP hides a configured private publication from the catalog and 
     assert.match(hidden.content[0].text, /Публикация не найдена/);
     assert.deepEqual(hidden, await read('unconfigured-places'));
     assert.equal((await read('places')).structuredContent.id, 'central');
+    const describe = (publication_id) => mcp('tools/call', {
+      name: 'describe_publication', arguments: { publication_id },
+    });
+    const hiddenDescription = await describe('private-places');
+    assert.equal(hiddenDescription.isError, true);
+    assert.equal(hiddenDescription.content[0].text, 'Публикация не найдена');
+    assert.deepEqual(hiddenDescription, await describe('unconfigured-places'));
   }
 });
 
@@ -884,4 +888,50 @@ test('delegated status reports the confirmed version while gateway routes are cl
   const settled = cli(['status'], 'OK', 0, environment);
   assert.equal(settled.currentVersion, change.planId);
   assert.deepEqual(settled.closedRoutes, []);
+});
+
+test('the MCP catalog continues filtered pages against the current deployment on both versions', async () => {
+  const { currentVersion } = cli(['status']);
+  const ids = Array.from({ length: 21 }, (_, index) => `catalog-${String(index).padStart(2, '0')}`);
+  const catalog = await planPrivateConfig(({ publications }) => {
+    for (const id of [...ids].reverse()) publications[id] = { ...publications.places, title: `Catalog ${id}` };
+  });
+  cli(['config', 'apply', catalog.planId]);
+  const list = (mcp, args) => mcp('tools/call', { name: 'list_publications', arguments: args });
+  const pageIds = (page) => page.publications.map(({ id }) => id);
+  const filters = { query: 'Catalog', protocol: 'features', provider: 'file-features', operation: 'get_feature' };
+  try {
+    const legacy = await connectMcp(gateway);
+    const modern = connectModernMcp(gateway);
+    const first = (await list(legacy, filters)).structuredContent;
+    assert.deepEqual(pageIds(first), ids.slice(0, 20));
+    assert.equal(typeof first.next_cursor, 'string');
+    assert.deepEqual((await list(modern, filters)).structuredContent, first);
+    const final = (await list(modern, { cursor: first.next_cursor })).structuredContent;
+    assert.deepEqual(pageIds(final), [ids[20]]);
+    assert.equal(final.next_cursor, undefined);
+    const small = (await list(legacy, { ...filters, limit: 1 })).structuredContent;
+    assert.deepEqual(pageIds(small), [ids[0]]);
+    assert.deepEqual(pageIds((await list(modern, { ...filters, limit: 100 })).structuredContent), ids);
+    for (const mcp of [legacy, modern]) {
+      assert.equal((await list(mcp, { limit: 101 })).isError, true);
+      assert.equal((await list(mcp, { cursor: 'invalid' })).isError, true);
+      assert.equal((await list(mcp, { cursor: small.next_cursor, query: 'changed' })).isError, true);
+    }
+
+    // Apply a visibility change between requests. The cursor retains its filter and page size.
+    const changed = await planPrivateConfig(({ publications }) => {
+      for (const id of ids) publications[id] = { ...publications.places, title: `Catalog ${id}` };
+      publications[ids[1]].access = 'private';
+      publications[ids[2]].title = 'Revised Catalog title';
+    });
+    cli(['config', 'apply', changed.planId]);
+    const next = { cursor: small.next_cursor };
+    const continued = (await list(legacy, next)).structuredContent;
+    assert.deepEqual(pageIds(continued), [ids[2]]);
+    assert.equal(continued.publications[0].title, 'Revised Catalog title');
+    assert.deepEqual((await list(modern, next)).structuredContent, continued);
+  } finally {
+    cli(['config', 'apply', cli(['config', 'plan', '--rollback-to', currentVersion]).planId]);
+  }
 });
