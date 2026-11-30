@@ -59,7 +59,7 @@ function pygeoapiConfig(config: FeaturesConfig, instance = builtInProviderId(con
       mimetype: 'application/json; charset=UTF-8',
       encoding: 'utf-8',
       languages: ['en-US'],
-      limits: { default_items: 20, max_items: 100 },
+      limits: { default_items: config.featuresLimits?.default_items ?? 20, max_items: config.featuresLimits?.max_items ?? 100 },
       map: {
         url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
         attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>',
@@ -381,18 +381,32 @@ ${config.auth ? publicationRoutes(protectedIds, false) + publicationRoutes(publi
 		header @switching Content-Type application/json
 		respond @switching \`{"code":"ServiceUnavailable"}\` 503`;
   const mcpPaths = mcp ? mcpPublications(config).filter(({ protocol }) => protocol === 'features')
-    .map(({ url }) => `${new URL(url).pathname}/items/*`) : [];
+    .flatMap(({ url }) => {
+      const items = `${new URL(url).pathname}/items`;
+      return config.featuresLimits ? [items, `${items}/*`] : [`${items}/*`];
+    }) : [];
+  const mcpPostPaths = mcp && config.featuresLimits ? publications
+    .filter(([, publication]) => publication.protocol === 'features' && postgisSource(config, publication.source))
+    .map(([id, publication]) => `${new URL(publicationUrl(config, id, publication)).pathname}/items`) : [];
   const mcpReadGateway = mcpPaths.length ? `
 http://:${mcpReadPort} {
 	@mcpRead {
 		method GET
 		path ${mcpPaths.join(' ')}
 	}
+${mcpPostPaths.length ? `	@mcpQueryPost {
+		method POST
+		header Content-Type application/json
+		path ${mcpPostPaths.join(' ')}
+	}` : ''}
 	route {
 ${switchingGate}
 		request_header -Authorization
 		request_header -Cookie
-		handle @mcpRead {
+		vars @mcpRead gis_mcp_read_allowed true
+		${mcpPostPaths.length ? 'vars @mcpQueryPost gis_mcp_read_allowed true' : ''}
+		@mcpReadAllowed vars gis_mcp_read_allowed true
+		handle @mcpReadAllowed {
 			route {
 ${routes}
 			}
@@ -869,6 +883,7 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
     await writeFile(join(revisionDirectory, 'platform-landing-mcp.html'), landingPage(landing, null, true));
     const mcp: McpConfiguration = {
       origin: new URL(config.publicUrl).origin, catalogVersion: 2, publications: mcpPublications(config),
+      featuresLimits: config.featuresLimits,
       ...(config.auth && { oauthResource: mcpResource }),
     };
     await writeFile(join(revisionDirectory, 'mcp.json'), JSON.stringify(mcp));

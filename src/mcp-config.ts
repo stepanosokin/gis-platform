@@ -1,14 +1,15 @@
 import { access } from 'node:fs/promises';
 import { join } from 'node:path';
-import { crs84, publicationEntries, publicationUrl, type FeaturesConfig, type Publication } from './config.js';
+import { crs84, postgisSource, publicationEntries, publicationUrl, type FeaturesConfig, type Publication } from './config.js';
 import { matrixSet, vectorTileType } from './tiles-profile.js';
 
 export const mcpReadPort = 2081;
 export const mcpLoopbackBinds = ['127.0.0.1', '::1', '[::1]'];
 export const getFeatureTool = 'get_feature';
+export const queryFeaturesTool = 'query_features';
 
-export function publicationTools(protocol: Publication['protocol']) {
-  return protocol === 'features' ? [getFeatureTool] : [];
+export function publicationTools(protocol: Publication['protocol'], featuresQuery: boolean) {
+  return protocol === 'features' ? [getFeatureTool, ...(featuresQuery ? [queryFeaturesTool] : [])] : [];
 }
 
 export function mcpUrl(config: FeaturesConfig): string | null {
@@ -19,8 +20,12 @@ export function mcpUrl(config: FeaturesConfig): string | null {
 
 function protocolMetadata(config: FeaturesConfig, publication: Publication, url: string) {
   switch (publication.protocol) {
-    case 'features':
-      return { crs: publication.crs ?? [crs84], items_url: `${url}/items?f=json` };
+    case 'features': {
+      const filters = ['bbox', ...(publication.time_field ? ['datetime'] : []),
+        ...(postgisSource(config, publication.source) ? ['cql2_text', 'cql2_json'] : [])];
+      return { crs: publication.crs ?? [crs84], items_url: `${url}/items?f=json`,
+        ...(config.featuresLimits && { filters }) };
+    }
     case 'maps':
       return { map_url: `${url}/map?f=png`, media_type: 'image/png' };
     case 'tiles':
@@ -48,6 +53,7 @@ export interface McpConfiguration {
   catalogVersion: 2;
   publications: ReturnType<typeof mcpPublications>;
   oauthResource?: string;
+  featuresLimits?: FeaturesConfig['featuresLimits'];
 }
 
 export async function hasMcp(directory: string) {

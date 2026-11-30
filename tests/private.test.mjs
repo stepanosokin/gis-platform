@@ -279,6 +279,27 @@ test('MCP OAuth revocation, blocking and password reset end protected reads on b
   assert.equal((await (await refreshMcp(reset.refresh_token)).json()).error, 'invalid_grant');
 });
 
+test('MCP Features checks both versions for current access again when a cursor is used', async () => {
+  const email = 'mcp-features-cursor@example.test';
+  const pair = await mcpGrant(email);
+  cli(['access', 'grant', 'private-places', '--email', email]);
+  const clients = [await connectMcp(gateway, bearer(pair.access_token).headers),
+    connectModernMcp(gateway, bearer(pair.access_token).headers)];
+  const query = (mcp, args) => mcp('tools/call', { name: 'query_features', arguments: args });
+  const firstPages = await Promise.all(clients.map((mcp) => query(mcp, { publication_id: 'private-places', limit: 1 })));
+  assert.ok(firstPages.every((page) => page.structuredContent?.next_cursor));
+  cli(['access', 'revoke', 'private-places', '--email', email]);
+  for (const [index, mcp] of clients.entries()) {
+    const denied = await query(mcp, { cursor: firstPages[index].structuredContent.next_cursor });
+    const hidden = await query(mcp, { publication_id: 'private-places', datetime: '2026-11-01T12:00:00Z' });
+    const unknown = await query(mcp, { publication_id: 'unknown-places', datetime: '2026-11-01T12:00:00Z' });
+    assert.equal(denied.isError, true);
+    assert.deepEqual(denied, unknown);
+    assert.deepEqual(hidden, unknown);
+    assert.equal((await query(mcp, { publication_id: 'registered-places', limit: 1 })).structuredContent.features.length, 1);
+  }
+});
+
 test('MCP OAuth lets a browser-confirmed user read with current permissions on both versions', async () => {
   const flow = await startMcpAuthorization(`${gateway}/mcp`, callback);
   const begin = await request(flow.authorizationUrl);

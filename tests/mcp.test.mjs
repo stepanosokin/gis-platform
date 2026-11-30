@@ -5,6 +5,63 @@ import { connectMcp, connectModernMcp, mcpInitialize, mcpRequest, mcpVersion, mo
 
 const gateway = process.env.GIS_TEST_PUBLIC_URL;
 
+test('MCP Features returns a GeoJSON page and continues with the first unissued feature', async () => {
+  const collection = await (await fetch(`${gateway}/pygeoapi/features/collections/places/items?f=json`)).json();
+  assert.equal(collection.features.length, 3);
+  for (const request of [await connectMcp(gateway), connectModernMcp(gateway)]) {
+    const read = (args) => request('tools/call', { name: 'query_features', arguments: args });
+    const first = (await read({ publication_id: 'places', limit: 2 })).structuredContent;
+    assert.equal(first.type, 'FeatureCollection');
+    assert.deepEqual(first.features, collection.features.slice(0, 2));
+    assert.ok(first.next_cursor);
+    const last = (await read({ cursor: first.next_cursor })).structuredContent;
+    assert.deepEqual(last.features, collection.features.slice(2));
+    assert.equal(last.next_cursor, undefined);
+    const subset = (await read({ publication_id: 'places', bbox: [37.61, 55.74, 37.63, 55.76] })).structuredContent;
+    assert.deepEqual(subset.features.map(({ id }) => id), ['central']);
+    const empty = (await read({ publication_id: 'places', bbox: [0, 0, 1, 1] })).structuredContent;
+    assert.deepEqual(empty, { type: 'FeatureCollection', features: [] });
+    const unsupported = await read({ publication_id: 'places', datetime: '2026-01-01T00:00:00Z' });
+    assert.equal(unsupported.isError, true);
+    assert.match(unsupported.content[0].text, /datetime.*bbox/);
+    const malformed = await read({ cursor: 'x' });
+    assert.equal(malformed.isError, true);
+    assert.match(malformed.content[0].text, /Недействительный курсор Features/);
+  }
+});
+
+test('MCP Features times out one provider call and gives a later page a new deadline on both versions', async () => {
+  const clients = [await connectMcp(gateway, undefined, 40_000), connectModernMcp(gateway, undefined, 40_000)];
+  const query = (mcp, args) => mcp('tools/call', { name: 'query_features', arguments: args });
+  const pages = await Promise.all(clients.map((mcp) => query(mcp, { publication_id: 'places', limit: 1 })));
+  const cursors = pages.map(({ structuredContent }) => structuredContent.next_cursor);
+  assert.ok(cursors.every(Boolean));
+  const provider = (action) => {
+    const result = spawnSync('docker', ['compose', '-p', process.env.COMPOSE_PROJECT_NAME, action, 'pygeoapi'],
+      { encoding: 'utf8', windowsHide: true });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+  };
+  provider('pause');
+  try {
+    const start = performance.now();
+    const errors = await Promise.all(clients.map((mcp, index) => query(mcp, { cursor: cursors[index] })));
+    assert.ok(performance.now() - start >= 28_000);
+    for (const result of errors) {
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /Время чтения Features истекло.*сузьте запрос/);
+    }
+  } finally {
+    provider('unpause');
+  }
+  const expected = (await (await fetch(`${gateway}/pygeoapi/features/collections/places/items?f=json`)).json())
+    .features[1];
+  for (const [index, mcp] of clients.entries()) {
+    const { structuredContent } = await query(mcp, { cursor: cursors[index] });
+    assert.deepEqual(structuredContent.features, [expected]);
+  }
+});
+
 test('the public home page links to the configured MCP endpoint', async () => {
   const response = await fetch(gateway);
   assert.equal(response.status, 200);
@@ -44,8 +101,9 @@ test('both MCP versions describe the same public publication and applicable tool
       bbox: [37, 55, 40, 58],
       crs: ['http://www.opengis.net/def/crs/OGC/1.3/CRS84'],
       items_url: `${gateway}/pygeoapi/features/collections/places/items?f=json`,
+      filters: ['bbox'],
     },
-    tools: ['get_feature'],
+    tools: ['get_feature', 'query_features'],
   });
   assert.deepEqual((await modern('tools/call', args)).structuredContent, described);
 });

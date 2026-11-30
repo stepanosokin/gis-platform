@@ -6,7 +6,7 @@ import express from 'express';
 import { readFeaturesConfig } from './config.js';
 import { mcpPublications, type McpConfiguration } from './mcp-config.js';
 import { registerCatalogTools } from './mcp-catalog.js';
-import { registerFeaturesTool } from './mcp-features.js';
+import { registerFeaturesTool, registerQueryFeaturesTool } from './mcp-features.js';
 import { mcpBearerToken, mcpIdentityPath, mcpProtectedResource, mcpReadScope } from './mcp-auth-contract.js';
 
 const settings = JSON.parse(await readFile('/etc/gis/mcp.json', 'utf8')) as
@@ -15,11 +15,13 @@ const settings = JSON.parse(await readFile('/etc/gis/mcp.json', 'utf8')) as
 const { origin } = settings;
 // Recovery can start a revision prepared before the catalog was introduced.
 const publications = settings.catalogVersion === undefined
-  ? mcpPublications((await readFeaturesConfig('/etc/gis/platform.yaml')).config).filter(({ access }) => access === 'public')
+  ? mcpPublications({ ...(await readFeaturesConfig('/etc/gis/platform.yaml')).config, featuresLimits: undefined })
+    .filter(({ access }) => access === 'public')
   : settings.catalogVersion === 1 ? settings.publications.map((publication) => ({ ...publication, access: 'public' as const }))
     : settings.publications;
 publications.sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
 const resource = settings.catalogVersion === 2 && settings.oauthResource ? new URL(settings.oauthResource) : null;
+const featuresLimits = settings.catalogVersion === 2 ? settings.featuresLimits : undefined;
 const resourceMetadataUrl = new URL(mcpProtectedResource, origin).href;
 const publicPublications = publications.filter(({ access }) => access === 'public');
 const app = express();
@@ -39,9 +41,13 @@ const handler = createMcpHandler(({ era, authInfo }) => {
   const allowed = authInfo?.extra?.allowed;
   const visible = allowed instanceof Set ? publications.filter(({ id }) => allowed.has(id)) : publicPublications;
   const features = visible.filter(({ protocol }) => protocol === 'features');
-  const confirmation = authInfo?.extra?.confirmation;
-  registerCatalogTools(server, visible);
-  if (features.length) registerFeaturesTool(server, features, typeof confirmation === 'string' ? confirmation : undefined);
+  const proof = authInfo?.extra?.confirmation;
+  const confirmation = typeof proof === 'string' ? proof : undefined;
+  registerCatalogTools(server, visible, Boolean(featuresLimits));
+  if (features.length) {
+    registerFeaturesTool(server, features, confirmation);
+    if (featuresLimits) registerQueryFeaturesTool(server, features, featuresLimits, confirmation);
+  }
   return server;
 });
 

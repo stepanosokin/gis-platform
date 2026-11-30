@@ -78,6 +78,7 @@ type Source = { type: 'geojson'; path: string } | FileSource | PostgisSource;
 interface PlatformConfig {
   schema_version: 1;
   server: { host: string; port?: number; public_url?: string; tls?: Partial<TlsConfig> };
+  features_limits?: Partial<typeof defaultFeaturesLimits>;
   postgis_connections?: Record<string, PostgisConnection>;
   sources: Record<string, Source>;
   providers: Record<string, Provider>;
@@ -85,6 +86,8 @@ interface PlatformConfig {
   auth?: AuthConfig;
   cors?: CorsConfig;
 }
+
+export const defaultFeaturesLimits = { default_items: 100, max_items: 10_000, max_page_bytes: 32 * 1024 * 1024 };
 
 interface CorsConfig { allowed_origins: string[] }
 
@@ -122,6 +125,7 @@ export type FeaturesConfig = {
   publicUrl: string;
   publicOrigin?: string;
   sourcePath: string;
+  featuresLimits?: typeof defaultFeaturesLimits;
   geojsonSourceId?: string;
   vectorFiles?: Record<string, VectorFileSource>;
   rasterFiles?: Record<string, RasterFileSource>;
@@ -336,6 +340,7 @@ export function serializeFeaturesConfig(config: FeaturesConfig) {
   const snapshot: PlatformConfig = {
     schema_version: 1,
     server: { host: new URL(config.publicUrl).hostname, port: config.port, public_url: config.publicOrigin, tls: config.tls },
+    features_limits: config.featuresLimits,
     postgis_connections: config.postgisConnections,
     sources: {
       ...(config.sourcePath && { [geojsonSourceId]: { type: 'geojson', path: config.sourcePath } }),
@@ -381,6 +386,10 @@ export function parseFeaturesConfig(yaml: string, directory: string): FeaturesCo
   }
 
   const providers = Object.entries(config.providers);
+  const featuresLimits = { ...defaultFeaturesLimits, ...config.features_limits };
+  if (featuresLimits.default_items > featuresLimits.max_items) {
+    throw new Error('features_limits.default_items cannot exceed features_limits.max_items.');
+  }
   const cors = config.cors;
   if (cors?.allowed_origins.some((origin) => URL.parse(origin)?.origin !== origin)) {
     throw new Error('CORS origins must be canonical HTTP(S) origins without a path.');
@@ -653,6 +662,7 @@ export function parseFeaturesConfig(yaml: string, directory: string): FeaturesCo
     publicUrl: new URL(builtIn ? `${builtInRoot}/features` : '/features', publicAddress ?? gatewayAddress).href,
     ...(publicAddress && { publicOrigin: publicAddress.origin }),
     sourcePath: geojson ? resolve(directory, geojson[1].path) : '',
+    featuresLimits,
     ...(config.postgis_connections && { postgisConnections }),
     ...(postgisSources.length && { postgisSources: Object.fromEntries(postgisSources) }),
     ...(vectorFiles.length && { vectorFiles: Object.fromEntries(vectorFiles) }),

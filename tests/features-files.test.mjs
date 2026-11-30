@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { renameSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout } from 'node:timers/promises';
+import { connectMcp, connectModernMcp } from './mcp-client.mjs';
 
 const filename = process.env.GIS_TEST_CONFIG;
 const gateway = process.env.GIS_TEST_PUBLIC_URL;
@@ -44,6 +46,7 @@ function apply(contents) {
   assert.equal(plan.status, 0, JSON.stringify(plan.result));
   const applied = cli('apply', plan.result.data.planId);
   assert.equal(applied.status, 0, JSON.stringify(applied.result));
+  return plan.result.data.planId;
 }
 
 function withShapefile() {
@@ -105,6 +108,12 @@ test('GeoParquet WKB returns explicit IDs and intersects a bbox that does not co
   assert.equal(polygon.geometry.type, 'Polygon');
   const { body: during } = await get(items, { datetime: '2026-01-02T00:00:00Z/..' });
   assert.deepEqual(during.features.map(({ id }) => id), ['crossing', 'area/with-hole', 'timeless']);
+  for (const mcp of [await connectMcp(gateway), connectModernMcp(gateway)]) {
+    const result = await mcp('tools/call', { name: 'query_features', arguments: {
+      publication_id: 'parquet-places', bbox: [38, 55, 39, 56], datetime: '2026-01-02T00:00:00Z/..',
+    } });
+    assert.deepEqual(result.structuredContent.features.map(({ id }) => id), ['crossing']);
+  }
   const { body: rejectedFilter } = await get(items, { filter: "key = 'crossing'" }, 400);
   assert.match(rejectedFilter.description, /CQL2/);
   const { body: details } = await get('/collections/parquet-places');
@@ -112,6 +121,90 @@ test('GeoParquet WKB returns explicit IDs and intersects a bbox that does not co
   const { body: api } = await get('/openapi');
   assert.ok(api.paths[items].get.parameters.some((entry) => entry.$ref?.endsWith('/parameters/datetime')));
   assert.equal(api.paths[items].post, undefined);
+});
+
+test('MCP Features observes configurable page sizes and returns only whole records within the byte limit', async () => {
+  const features = [
+    ['a', 38, 'é'.repeat(310)], ['b', 38, 'é'.repeat(310)], ['c', 38, 'é'.repeat(310)],
+    ['large', 39, 'é'.repeat(1100)],
+  ].map(([id, longitude, label]) => ({ type: 'Feature', id, properties: { label },
+    geometry: { type: 'Point', coordinates: [longitude, 56] } }));
+  writeFileSync(join(dirname(filename), 'sized.geojson'), JSON.stringify({ type: 'FeatureCollection', features }));
+  apply(yaml()
+    .replace('sources:', 'features_limits: {default_items: 1, max_items: 2, max_page_bytes: 1024}\nsources:')
+    .replace('package: {type: geopackage, path: places.gpkg, layer: places, id_field: key}',
+      'byte-source: {type: geojson, path: sized.geojson}')
+    .replace('  places:\n    source: package', '  byte-places:\n    source: byte-source'));
+  const items = '/collections/byte-places/items';
+  assert.equal((await get(items)).body.features.length, 1);
+  assert.equal((await get(items, { limit: 10000 })).body.features.length, 2);
+  let reference;
+  for (const mcp of [await connectMcp(gateway), connectModernMcp(gateway)]) {
+    const query = async (args) => {
+      const result = await mcp('tools/call', { name: 'query_features', arguments: args });
+      assert.notEqual(result.isError, true, result.content[0]?.text);
+      const page = result.structuredContent;
+      assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 1024);
+      return page;
+    };
+    const pages = [await query({ publication_id: 'byte-places', bbox: [37.5, 55, 38.5, 57], limit: 10000 })];
+    while (pages.at(-1).next_cursor) {
+      assert.ok(pages.length < 4);
+      pages.push(await query({ cursor: pages.at(-1).next_cursor }));
+    }
+    assert.deepEqual(pages.map(({ features }) => features.map(({ id }) => id)), [['a'], ['b'], ['c']]);
+    assert.deepEqual(pages.flatMap(({ features }) => features), features.slice(0, 3));
+    const oversized = await query({ publication_id: 'byte-places', bbox: [38.9, 55, 39.1, 57] });
+    assert.deepEqual(oversized.features, []);
+    assert.equal(oversized.incomplete, true);
+    assert.match(oversized.message, /предел/);
+    assert.ok(oversized.url.startsWith(gateway));
+    if (reference) assert.deepEqual(pages, reference);
+    else reference = pages;
+  }
+});
+
+test('MCP Features continues when a provider collection has a lower item limit', async () => {
+  const revision = apply(yaml());
+  const nativeConfig = join(process.env.GIS_STATE_DIR, 'plans', revision, 'pygeoapi.yml');
+  const original = readFileSync(nativeConfig, 'utf8');
+  const configured = JSON.parse(original);
+  configured.resources.places.limits = { max_items: 1 };
+  const items = '/collections/places/items';
+  async function restartProvider() {
+    const provider = spawnSync('docker', ['compose', '-p', process.env.COMPOSE_PROJECT_NAME, 'restart', 'pygeoapi'],
+      { encoding: 'utf8', windowsHide: true });
+    assert.ifError(provider.error);
+    assert.equal(provider.status, 0, provider.stderr);
+    for (let attempt = 0; ; attempt++) {
+      const ready = await fetch(`${gateway}/pygeoapi/features${items}?f=json&limit=1`,
+        { headers: { Connection: 'close' }, signal: AbortSignal.timeout(1000) }).catch(() => undefined);
+      if (ready?.ok) {
+        await ready.body.cancel();
+        return;
+      }
+      await ready?.body?.cancel();
+      assert.ok(attempt < 40, 'pygeoapi did not restart');
+      await setTimeout(250);
+    }
+  }
+  try {
+    writeFileSync(nativeConfig, JSON.stringify(configured));
+    await restartProvider();
+    assert.deepEqual((await get(items, { limit: 2 })).body.features.map(({ id }) => id), ['reference']);
+    for (const mcp of [await connectMcp(gateway), connectModernMcp(gateway)]) {
+      const query = (args) => mcp('tools/call', { name: 'query_features', arguments: args });
+      const first = (await query({ publication_id: 'places', limit: 2 })).structuredContent;
+      assert.deepEqual(first.features.map(({ id }) => id), ['reference']);
+      assert.ok(first.next_cursor);
+      const second = (await query({ cursor: first.next_cursor })).structuredContent;
+      assert.deepEqual(second.features.map(({ id }) => id), ['crossing']);
+      assert.equal(second.next_cursor, undefined);
+    }
+  } finally {
+    writeFileSync(nativeConfig, original);
+    await restartProvider();
+  }
 });
 
 test('configured Features CRS are published and used for response and bbox coordinates', async () => {

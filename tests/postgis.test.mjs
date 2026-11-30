@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { stringify } from 'yaml';
 import { register, signIn } from './access-client.mjs';
+import { connectMcp, connectModernMcp } from './mcp-client.mjs';
 
 const filename = process.env.GIS_TEST_CONFIG;
 const gateway = process.env.GIS_TEST_PUBLIC_URL;
@@ -226,6 +227,27 @@ test('dynamic PostGIS publications through the gateway', async (t) => {
     }
     await request(items, 404, { method: 'POST', headers: { 'Content-Type': 'application/geo+json' }, body: '{}' });
     assert.equal((await request(items + '&filter-lang=cql2-text&filter=invalid', 400)).code, 'InvalidParameterValue');
+    let reference;
+    for (const mcp of [await connectMcp(gateway), connectModernMcp(gateway)]) {
+      const query = (args) => mcp('tools/call', { name: 'query_features', arguments: args });
+      const input = { publication_id: 'observations', bbox: [37, 55, 39, 57] };
+      const first = await query({ ...input, limit: 1, cql2_json: JSON.parse(pageFilter.body) });
+      assert.equal(first?.isError, undefined, first?.content[0]?.text);
+      const json = first.structuredContent;
+      assert.deepEqual(ids(json), ['early']);
+      const continued = (await query({ cursor: json.next_cursor })).structuredContent;
+      assert.deepEqual(ids(continued), ['late']);
+      assert.equal(continued.next_cursor, undefined);
+      const text = (await query({ ...input, cql2_text: "label = 'Same'" })).structuredContent;
+      assert.deepEqual(ids(text), ['early', 'late']);
+      const time = (await query({ ...input, datetime: '../2026-11-02T12:00:00Z' })).structuredContent;
+      assert.deepEqual(ids(time), ['early', 'middle']);
+      const failure = await query({ ...input, cql2_text: 'invalid' });
+      assert.equal(failure.isError, true);
+      assert.match(failure.content[0].text, /HTTP 400: InvalidParameterValue/);
+      if (reference) assert.deepEqual([json, continued, text, time], reference);
+      else reference = [json, continued, text, time];
+    }
     const queryables = await request(collection + '/queryables?f=json');
     assert.equal(queryables.properties.label.type, 'string');
     const api = await request('/pygeoapi/features/openapi?f=json');

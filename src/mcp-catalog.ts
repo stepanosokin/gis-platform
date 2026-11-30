@@ -28,7 +28,7 @@ function readCursor(cursor: string) {
   }
 }
 
-export function registerCatalogTools(server: McpServer, publications: McpConfiguration['publications']) {
+export function registerCatalogTools(server: McpServer, publications: McpConfiguration['publications'], featuresQuery: boolean) {
   server.registerTool('list_publications', {
     description: 'Найти доступные публикации по названию, протоколу, экземпляру или инструменту MCP.',
     annotations: { readOnlyHint: true },
@@ -49,7 +49,7 @@ export function registerCatalogTools(server: McpServer, publications: McpConfigu
           (title !== undefined && !publication.title.toLowerCase().includes(title)) ||
           (protocol !== undefined && publication.protocol !== protocol) ||
           (provider !== undefined && publication.provider !== provider) ||
-          (operation !== undefined && !publicationTools(publication.protocol).includes(operation))) continue;
+          (operation !== undefined && !publicationTools(publication.protocol, featuresQuery).includes(operation))) continue;
       if (page.length === limit) {
         const next_cursor = Buffer.from(JSON.stringify({ after: page[limit - 1]!.id, filters: state.filters }))
           .toString('base64url');
@@ -68,7 +68,7 @@ export function registerCatalogTools(server: McpServer, publications: McpConfigu
     if (!publication) throw new Error('Публикация не найдена');
     return toolResult({
       ...catalogEntry(publication), description: publication.description,
-      protocol_metadata: publication.protocol_metadata, tools: publicationTools(publication.protocol),
+      protocol_metadata: publication.protocol_metadata, tools: publicationTools(publication.protocol, featuresQuery),
     });
   });
 }
