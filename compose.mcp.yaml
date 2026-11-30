@@ -1,4 +1,12 @@
 services:
+  caddy:
+    volumes:
+      - type: bind
+        source: ${GIS_CADDY_PLANS_DIR:-${GIS_REVISION_DIR:?GIS_REVISION_DIR is required}}
+        target: /etc/caddy/versions
+        read_only: true
+        bind:
+          create_host_path: false
   mcp:
     build:
       context: .
@@ -12,8 +20,14 @@ services:
       retries: 15
     volumes:
       - type: bind
-        source: ${GIS_REVISION_DIR:?GIS_REVISION_DIR is required}
+        source: ${GIS_MCP_RUNTIME_DIR:-${GIS_REVISION_DIR:?GIS_REVISION_DIR is required}}
         target: /etc/gis
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${GIS_MCP_STATUS_DIR:-${GIS_REVISION_DIR:?GIS_REVISION_DIR is required}}
+        target: /etc/gis-status
         read_only: true
         bind:
           create_host_path: false

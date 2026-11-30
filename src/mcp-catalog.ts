@@ -3,6 +3,10 @@ import { z } from 'zod';
 import { publicationTools, type McpConfiguration } from './mcp-config.js';
 import { describeDggs } from './mcp-dggs.js';
 
+function toolsFor(publication: McpConfiguration['publications'][number], reading: Parameters<typeof publicationTools>[1]) {
+  return [...publicationTools(publication.protocol, reading), ...(publication.operations ?? []).map(({ name }) => name)];
+}
+
 const filters = z.strictObject({
   query: z.string().describe('Подстрока в названии, без учёта регистра').optional(),
   protocol: z.enum(['features', 'maps', 'mvt', 'tiles', 'dggs']).optional(),
@@ -51,7 +55,7 @@ export function registerCatalogTools(server: McpServer, publications: McpConfigu
           (title !== undefined && !publication.title.toLowerCase().includes(title)) ||
           (protocol !== undefined && publication.protocol !== protocol) ||
           (provider !== undefined && publication.provider !== provider) ||
-          (operation !== undefined && !publicationTools(publication.protocol, reading).includes(operation))) continue;
+          (operation !== undefined && !toolsFor(publication, reading).includes(operation))) continue;
       if (page.length === limit) {
         const next_cursor = Buffer.from(JSON.stringify({ after: page[limit - 1]!.id, filters: state.filters }))
           .toString('base64url');
@@ -72,7 +76,7 @@ export function registerCatalogTools(server: McpServer, publications: McpConfigu
       ...catalogEntry(publication), description: publication.description,
       protocol_metadata: publication.protocol === 'dggs' && reading.dggsRead
         ? await describeDggs(publication, signal, confirmation) : publication.protocol_metadata,
-      tools: publicationTools(publication.protocol, reading),
+      tools: toolsFor(publication, reading),
     });
   });
 }

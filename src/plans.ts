@@ -16,6 +16,7 @@ import { statusSnapshot, type ActiveState, type ApplyResult } from './configurat
 import { archiveGatewayTls, gatewayTlsFiles, gatewayTlsFingerprint, GatewayTlsError } from './gateway-tls.js';
 import { checkedYaml, draftFile, draftYaml, readDraftText, textDigest, workingYaml } from './config-draft.js';
 import { mcpUrl } from './mcp-config.js';
+import { replaceStateFile } from './state-files.js';
 
 interface Plan {
   planId: string;
@@ -38,21 +39,14 @@ const stateDirectory = resolve(process.env.GIS_STATE_DIR ??
 const legacyActiveFile = join(stateDirectory, 'active.json');
 const activeFile = join(stateDirectory, 'status', 'active.json');
 const planDirectory = (planId: string) => join(stateDirectory, 'plans', planId);
-const gatewayRevision = 13;
+const gatewayRevision = 14;
 
 function missing(error: unknown) {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT';
 }
 
 export async function writeStateJson(filename: string, value: unknown) {
-  await mkdir(dirname(filename), { recursive: true, mode: 0o700 });
-  const temporaryFile = `${filename}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(temporaryFile, JSON.stringify(value), { flag: 'wx', mode: 0o600, flush: true });
-    await rename(temporaryFile, filename);
-  } finally {
-    await rm(temporaryFile, { force: true });
-  }
+  await replaceStateFile(filename, JSON.stringify(value));
 }
 
 async function readActive(): Promise<ActiveState> {

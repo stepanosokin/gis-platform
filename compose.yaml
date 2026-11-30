@@ -7,12 +7,12 @@ services:
       GIS_PUBLIC_BIND: ${GIS_PUBLIC_BIND:-}
     ports:
       - "${GIS_PUBLIC_BIND:+${GIS_PUBLIC_BIND:-}:}${GIS_PUBLIC_PORT:-80}:${GIS_CADDY_PORT:-80}"
-    command: [caddy, run, --config, /etc/caddy/gis/Caddyfile, --adapter, caddyfile]
+    command: [caddy, run, --config, "${GIS_CADDY_CONFIG_FILE:-/etc/caddy/gis/Caddyfile}", --adapter, caddyfile]
     volumes:
       - caddy_data:/data
       - caddy_config:/config
       - type: bind
-        source: ${GIS_REVISION_DIR:-./.gis-platform}
+        source: ${GIS_CADDY_STATE_DIR:-${GIS_REVISION_DIR:-./.gis-platform}}
         target: /etc/caddy/gis
         read_only: true
         bind:

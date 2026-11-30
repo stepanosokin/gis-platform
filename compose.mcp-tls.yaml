@@ -1,0 +1,11 @@
+services:
+  caddy:
+    ports:
+      - "${GIS_PUBLIC_BIND:+${GIS_PUBLIC_BIND:-}:}${GIS_HTTP_REDIRECT_PORT:-80}:80"
+    volumes:
+      - type: bind
+        source: ${GIS_CADDY_TLS_DIR:?GIS_CADDY_TLS_DIR is required}
+        target: /etc/caddy/certificates
+        read_only: true
+        bind:
+          create_host_path: false

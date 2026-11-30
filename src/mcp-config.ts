@@ -2,6 +2,7 @@ import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 import { crs84, postgisSource, publicationEntries, publicationUrl, type FeaturesConfig, type Publication } from './config.js';
 import { matrixSet, vectorTileType } from './tiles-profile.js';
+import type { McpAdapterOperation } from './mcp-adapter-contract.js';
 
 export const mcpReadPort = 2081;
 export const mcpLoopbackBinds = ['127.0.0.1', '::1', '[::1]'];
@@ -58,15 +59,25 @@ export function mcpPublications(config: FeaturesConfig) {
   return publicationEntries(config).map(([id, publication]) => {
     const { title, protocol, provider, description, extent, access } = publication;
     const url = publicationUrl(config, id, publication);
+    const operations = config.providers?.[provider]?.mcp_adapter?.operations.filter((operation) => operation.protocol === protocol);
     return { id, title, protocol, provider, url, description, access,
+      ...(operations?.length && { operations }),
       protocol_metadata: { bbox: extent, ...protocolMetadata(config, publication, url) } };
   });
 }
 
+export function publicationOperationPath(url: string, operation: McpAdapterOperation) {
+  const collection = new URL(url).pathname;
+  if (operation.read === 'publication_get') return `${collection}/${operation.path}`;
+  return collection + (operation.read === 'features_items' ? '/items' : '');
+}
+
 export interface McpConfiguration {
   origin: string;
+  revision?: string;
   catalogVersion: 2;
   publications: ReturnType<typeof mcpPublications>;
+  adapters?: Record<string, McpAdapterOperation[]>;
   oauthResource?: string;
   featuresLimits?: FeaturesConfig['featuresLimits'];
   mapsRead?: true;

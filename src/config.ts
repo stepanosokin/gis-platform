@@ -4,6 +4,7 @@ import { Ajv } from 'ajv';
 import { parseDocument, stringify } from 'yaml';
 import schema from './platform.schema.json' with { type: 'json' };
 import type { AdminPermission } from './admin-command.js';
+import { validateMcpAdapters, type McpAdapter } from './mcp-adapter-contract.js';
 
 export interface Publication {
   source: string;
@@ -45,6 +46,7 @@ export interface ManagedProvider {
   );
   environment?: Record<string, string>;
   volumes?: Record<string, string>;
+  mcp_adapter?: McpAdapter;
 }
 
 type BuiltInPygeoapiApi = Extract<ManagedProvider['api'], { protocols: Publication['protocol'][] }> & { public_prefix: string };
@@ -54,7 +56,7 @@ const builtInPygeoapiApi: BuiltInPygeoapiApi = {
   scheme: 'http', port: 80, base_path: '/', links: 'canonical', readiness: '/openapi?f=json',
 };
 
-export type Provider = { type: 'pygeoapi'; image?: undefined; api?: BuiltInPygeoapiApi } | ManagedProvider;
+export type Provider = { type: 'pygeoapi'; image?: undefined; api?: BuiltInPygeoapiApi; mcp_adapter?: McpAdapter } | ManagedProvider;
 
 export interface PostgisSource {
   type: 'postgis';
@@ -351,7 +353,7 @@ export function serializeFeaturesConfig(config: FeaturesConfig) {
       ...config.dggsSources,
     },
     providers: Object.fromEntries(Object.entries(configuredProviders(config)).map(([id, provider]) =>
-      [id, provider.image ? provider : { type: 'pygeoapi' as const }])),
+      [id, provider.image ? provider : { type: 'pygeoapi' as const, mcp_adapter: provider.mcp_adapter }])),
     publications: Object.fromEntries(publicationEntries(config)),
     auth: config.auth,
     cors: config.cors,
@@ -386,6 +388,7 @@ export function parseFeaturesConfig(yaml: string, directory: string): FeaturesCo
   }
 
   const providers = Object.entries(config.providers);
+  validateMcpAdapters(providers);
   const featuresLimits = { ...defaultFeaturesLimits, ...config.features_limits };
   if (featuresLimits.default_items > featuresLimits.max_items) {
     throw new Error('features_limits.default_items cannot exceed features_limits.max_items.');

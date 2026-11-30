@@ -464,6 +464,39 @@ mcp_request tools/call '"name":"get_feature","arguments":{"publication_id":"plac
 
 Если результат превышает 32 МиБ UTF-8, MCP возвращает `incomplete: true` и ссылку через шлюз. Для поиска зон можно уменьшить окно. При открытии ссылки на закрытую публикацию используются права получателя. [Стандарт OGC API — DGGS](https://docs.ogc.org/is/21-038r1/21-038r1.html)
 
+#### Операции чтения из адаптера сервис-провайдера
+
+Адаптер может объявить дополнительные инструменты в разделе `mcp_adapter` своего integration YAML или в `providers.<id>` платформенного YAML. `config plan` проверяет имена и схемы, а `config apply` включает операции вместе с публикациями экземпляра. Пример операции для Features:
+
+```yaml
+mcp_adapter:
+  id: places-preview
+  version: 1
+  operations:
+    - name: preview_collection
+      description: Получить первую страницу объектов
+      protocol: features
+      read: features_items
+      query: [limit]
+      input_schema:
+        type: object
+        properties:
+          limit: { type: integer, minimum: 1, maximum: 10 }
+        required: [limit]
+      output_schema:
+        type: object
+        properties:
+          type: { const: FeatureCollection }
+          features: { type: array }
+        required: [type, features]
+```
+
+Платформа добавляет обязательный `publication_id` и проверяет публикацию по действующей версии и правам клиента. `read: collection` читает документ публикации, а `features_items` читает `/items` через шлюз. Для собственного обработчика в образе используйте `read: publication_get` и фиксированный `path: mcp-reads/<имя>` после URL публикации. Шлюз разрешает этот маршрут только для GET и применяет те же права. Features-операция может передавать объявленные целочисленные `limit` и `offset`. Дополнительные аргументы, регулярные выражения и `$ref` в схемах отклоняются. Операция читает JSON размером до 1 МиБ. Для больших страниц Features используйте `query_features`.
+
+Экземпляры с одинаковым именем, назначением и схемами используют один инструмент. При конфликте план сообщает имя и оба адаптера. После удаления последней совместимой публикации инструмент исчезает. Откат возвращает набор и схемы выбранной версии.
+
+В `2025-11-25` после `initialize` клиент открывает `GET /mcp` с заголовками `Accept: text/event-stream` и `MCP-Protocol-Version: 2025-11-25`. В `2026-07-28` клиент вызывает `subscriptions/listen` с `notifications.toolsListChanged: true`. Получив `notifications/tools/list_changed`, перечитайте `tools/list`. Изменение персонального разрешения действует сразу при чтении. Уведомления о наборе инструментов относятся к подтверждённому применению конфигурации. Штатное переключение конфигурации при прежних сетевых привязках использует reload Caddy и сохраняет открытые потоки. При остановке сервисов или разрыве транспорта откройте поток заново и перечитайте инструменты. [Подписки MCP](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions)
+
 ### Остановить, запустить или перезапустить
 
 Эти команды работают с **уже созданными контейнерами** и сохраняют именованные тома. Подставляйте имена или ID из списка текущего проекта. В примерах используются типичные имена контейнеров.

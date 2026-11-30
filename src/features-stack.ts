@@ -22,7 +22,9 @@ import { dggsConfig, dggsDataRoute, dggsDepthPattern, dggsDepthQueryPattern, dgg
   dggsSnapshotPath, dggsZoneParameters, runDggs } from './dggs-profile.js';
 import { healthUrl, publicationChecks, publicationHealth } from './publication-health.js';
 import { GatewayTlsError, gatewayTlsFiles, gatewayTlsProbe, inspectGatewayTls } from './gateway-tls.js';
-import { hasMcp, mcpLoopbackBinds, mcpPublications, mcpReadPort, mcpUrl, type McpConfiguration } from './mcp-config.js';
+import { caddyRevisionRoot, caddyRoot, caddyRuntimeDirectory, gatewayAdminSocket, gatewayRuntimeConfig, gatewayStateDirectory, liveGatewayFile,
+  mcpRuntimeDirectory, prepareLiveGateway, selectGatewayRuntime } from './gateway-runtime.js';
+import { hasMcp, mcpLoopbackBinds, mcpPublications, mcpReadPort, mcpUrl, publicationOperationPath, type McpConfiguration } from './mcp-config.js';
 import { mcpAuthorizationMetadata, mcpAuthorizePath, mcpIdentityHeader, mcpProtectedResource,
   mcpRevokePath, mcpTokenPath } from './mcp-auth-contract.js';
 import { builtInProviderId, builtInProviderRoot, hasGeoJson, hasProtocolMetadata, managedProviderRuns, needsMetadataService, pinnedImage,
@@ -384,7 +386,7 @@ ${config.auth ? publicationRoutes(protectedIds, false) + publicationRoutes(publi
   const mcpMartinPaths = mcpEntries.filter(({ protocol }) => protocol === 'mvt').map(({ url }) => new URL(url).pathname);
   const mcpDggsPaths = mcpEntries.filter(({ protocol }) => protocol === 'dggs')
     .map(({ url }) => new URL(url).pathname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  const mcpPaths = mcpEntries
+  const mcpPaths = [...new Set([...mcpEntries
     .flatMap(({ url, protocol }) => {
       const collection = new URL(url).pathname;
       if (protocol === 'mvt') return [collection];
@@ -398,7 +400,7 @@ ${config.auth ? publicationRoutes(protectedIds, false) + publicationRoutes(publi
       if (protocol !== 'features') return [];
       const items = `${collection}/items`;
       return config.featuresLimits ? [items, `${items}/*`] : [`${items}/*`];
-    });
+    }), ...mcpEntries.flatMap(({ url, operations }) => (operations ?? []).map((operation) => publicationOperationPath(url, operation)))])];
   const mcpPostPaths = mcp && config.featuresLimits ? publications
     .filter(([, publication]) => publication.protocol === 'features' && postgisSource(config, publication.source))
     .map(([id, publication]) => `${new URL(publicationUrl(config, id, publication)).pathname}/items`) : [];
@@ -676,6 +678,16 @@ function managedGatewayRoutes(config: FeaturesConfig,
 		}`);
       }
       for (const anonymous of [true, false]) {
+        for (const [publicationId, publication] of providerEntries.filter(([, entry]) => (entry.access === 'public') === anonymous)) {
+          const extensionPaths = [...new Set((instance?.mcp_adapter?.operations ?? [])
+            .filter((operation) => operation.protocol === protocol && operation.read === 'publication_get')
+            .map((operation) => operation.path))];
+          if (!extensionPaths.length) continue;
+          const collection = new URL(publicationUrl(config, publicationId, publication)).pathname;
+          const prefix = collection.slice(0, -publicationId.length);
+          addPublicationRoute(anonymous, proxy(Boolean(postgisSource(config, publication.source))), (name) => `method GET
+		path_regexp ${name} ^${prefix}(${publicationId})/(?:${extensionPaths.join('|')})$`);
+        }
         for (const postgis of [false, true]) {
           const visible = providerEntries.filter(([, entry]) => (entry.access === 'public') === anonymous &&
             Boolean(postgisSource(config, entry.source)) === postgis).map(([key]) => key);
@@ -906,7 +918,10 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
   if (mcpResource) {
     await writeFile(join(revisionDirectory, 'platform-landing-mcp.html'), landingPage(landing, null, true));
     const mcp: McpConfiguration = {
-      origin: new URL(config.publicUrl).origin, catalogVersion: 2, publications: mcpPublications(config),
+      origin: new URL(config.publicUrl).origin, catalogVersion: 2,
+      publications: mcpPublications(config).map(({ operations: _, ...publication }) => publication),
+      adapters: Object.fromEntries(Object.entries(config.providers ?? {}).flatMap(([id, provider]) =>
+        provider.mcp_adapter ? [[id, provider.mcp_adapter.operations]] : [])),
       featuresLimits: config.featuresLimits,
       mapsRead: true,
       featureResources: true,
@@ -918,6 +933,8 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
     await writeFile(join(revisionDirectory, 'mcp.json'), JSON.stringify(mcp));
   }
   await writeFile(join(revisionDirectory, 'Caddyfile'), caddyConfig(config));
+  const live = mcpResource !== null;
+  if (live) await prepareLiveGateway(revisionDirectory, (await gatewayTlsFiles(config, revisionDirectory))?.archived ?? false);
   if (config.providers) {
     await reuseManagedArtifacts(config, revisionDirectory, previous,
       sameSource && (!sourceHash || sourceHash === previousHash) && (!options.sourceHash || options.sourceHash === previousHash),
@@ -931,7 +948,8 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
   }
   await compose(config, revisionDirectory, 'config', '--quiet');
   await compose(config, revisionDirectory, 'run', '--rm', '--no-deps', '-T', '--entrypoint', 'caddy', 'caddy',
-    'validate', '--config', '/etc/caddy/gis/Caddyfile', '--adapter', 'caddyfile');
+    'validate', '--config', live ? `${caddyRevisionRoot(revisionDirectory)}/${liveGatewayFile}` : `${caddyRoot}/Caddyfile`,
+    '--adapter', 'caddyfile');
 
   if (useArchivedOpenApi) {
     const archived = await readFile(join(revisionDirectory, 'openapi.json'), 'utf8').catch((error: NodeJS.ErrnoException) => {
@@ -1515,11 +1533,13 @@ export function compose(config: FeaturesConfig, directory: string, ...args: stri
 
 async function composeRevision({ config, directory: revisionDirectory, tlsFingerprint }: Revision, ...args: string[]) {
   const files = [composeFile('compose.yaml')];
+  const live = await hasMcp(revisionDirectory);
+  const tls = await gatewayTlsFiles(config, revisionDirectory, tlsFingerprint !== undefined);
   const builtIn = builtInProviderId(config);
   if (config.publicationId === null || (config.providers && (!builtIn || !hasGeoJson(config, builtIn)))) {
     files.push(composeFile('compose.empty.yaml'));
   }
-  if (config.tls) files.push(composeFile('compose.tls.yaml'));
+  if (config.tls) files.push(composeFile(live && tls?.archived ? 'compose.mcp-tls.yaml' : 'compose.tls.yaml'));
   if (config.auth) {
     files.push(composeFile('compose.auth.yaml'));
     if (config.auth.mode === 'development') files.push(composeFile('compose.mailpit.yaml'));
@@ -1527,8 +1547,7 @@ async function composeRevision({ config, directory: revisionDirectory, tlsFinger
     if (config.auth.cli) files.push(join(revisionDirectory, 'compose.admin.json'));
   }
   if (config.providers) files.push(join(revisionDirectory, 'compose.providers.json'));
-  if (await hasMcp(revisionDirectory)) files.push(composeFile('compose.mcp.yaml'));
-  const tls = await gatewayTlsFiles(config, revisionDirectory, tlsFingerprint !== undefined);
+  if (live) files.push(composeFile('compose.mcp.yaml'));
   const { stdout } = await run('docker', ['compose', ...(project ? ['-p', project] : []),
     ...files.flatMap((file) => ['-f', file]), ...args], {
     env: {
@@ -1538,6 +1557,12 @@ async function composeRevision({ config, directory: revisionDirectory, tlsFinger
       GIS_TLS_CERT_FILE: tls?.files.cert_file,
       GIS_TLS_KEY_FILE: tls?.files.key_file,
       GIS_REVISION_DIR: revisionDirectory,
+      GIS_CADDY_STATE_DIR: live ? caddyRuntimeDirectory(revisionDirectory) : undefined,
+      GIS_CADDY_PLANS_DIR: live ? join(gatewayStateDirectory(revisionDirectory), 'plans') : undefined,
+      GIS_CADDY_TLS_DIR: live && tls?.archived ? join(gatewayStateDirectory(revisionDirectory), 'tls') : undefined,
+      GIS_CADDY_CONFIG_FILE: live ? `${caddyRoot}/${gatewayRuntimeConfig}` : undefined,
+      GIS_MCP_RUNTIME_DIR: live ? mcpRuntimeDirectory(revisionDirectory) : undefined,
+      GIS_MCP_STATUS_DIR: live ? join(gatewayStateDirectory(revisionDirectory), 'status') : undefined,
       GIS_PROVIDER_REVISION_DIR: await nativeProviderDirectory(revisionDirectory),
       GIS_SOURCE_FILE: config.sourcePath,
       GIS_AUTH_SECRET_FILE: config.auth?.secret_file,
@@ -1776,8 +1801,25 @@ export async function startFeaturesStack(revision: Revision, confirmed?: Revisio
   const confirmedMartin = new Set([...reusedProviders].filter((id) => config.providers?.[id]?.type === 'martin'));
   const optionalServices = [...confirmedMartin].map((id) => serviceName(config, id));
   const requiredServices = (await stackServices(config, revisionDirectory)).filter((service) => !optionalServices.includes(service));
+  const live = requiredServices.includes('mcp');
+  if (live) {
+    const files = await gatewayTlsFiles(config, revisionDirectory, tlsFingerprint !== undefined);
+    await selectGatewayRuntime(config, revisionDirectory, files?.archived ?? false);
+  }
   await composeRevision(revision, 'up', '-d', '--no-deps',
     ...(!requiredServices.length && !optionalServices.length ? ['--remove-orphans'] : []), 'caddy');
+  if (live) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await composeRevision(revision, 'exec', '-T', 'caddy', 'caddy', 'reload', '--address', gatewayAdminSocket,
+          '--config', `${caddyRoot}/${gatewayRuntimeConfig}`, '--adapter', 'caddyfile');
+        break;
+      } catch (error) {
+        if (attempt === 4) throw error;
+        await setTimeout(250);
+      }
+    }
+  }
   if (!builtInProviderId(config)) await compose(config, revisionDirectory, 'rm', '-sf', 'pygeoapi');
   if (optionalServices.length) {
     await compose(config, revisionDirectory, 'up', '-d', '--no-deps', '--remove-orphans', ...optionalServices);

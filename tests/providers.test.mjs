@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { createServer } from 'node:net';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { parse, stringify } from 'yaml';
-import { connectMcp } from './mcp-client.mjs';
+import { connectMcp, connectModernMcp, mcpInitialize, mcpVersion, modernMcpVersion, responseMessage } from './mcp-client.mjs';
+import { startMcpAuthorization } from '../dist/mcp-oauth-client.js';
 
 const run = promisify(execFile);
 const file = process.env.GIS_TEST_CONFIG;
@@ -62,6 +64,222 @@ async function applyConfig(config) {
   assert.equal(applied.code, 'OK', applied.data.message);
   return plan.data;
 }
+
+async function availablePort() {
+  const listener = createServer();
+  await new Promise((resolve, reject) => listener.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const { port } = listener.address();
+  await new Promise((resolve) => listener.close(resolve));
+  return port;
+}
+
+async function watchToolChanges(t, modern) {
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const method = 'subscriptions/listen';
+  const response = await fetch(gateway + '/mcp', {
+    method: modern ? 'POST' : 'GET', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(240_000)]),
+    headers: { Accept: 'text/event-stream', 'MCP-Protocol-Version': modern ? modernMcpVersion : mcpVersion,
+      ...(modern && { 'Content-Type': 'application/json', 'Mcp-Method': method }) },
+    ...(modern && { body: JSON.stringify({ jsonrpc: '2.0', id: 51, method, params: {
+      _meta: { 'io.modelcontextprotocol/protocolVersion': modernMcpVersion, 'io.modelcontextprotocol/clientCapabilities': {} },
+      notifications: { toolsListChanged: true },
+    } }) }),
+  });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /^text\/event-stream/);
+  const decoded = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  return async (expected) => {
+    for (;;) {
+      const boundary = /\r?\n\r?\n/.exec(buffer);
+      if (boundary) {
+        const frame = buffer.slice(0, boundary.index);
+        buffer = buffer.slice(boundary.index + boundary[0].length);
+        const data = frame.split(/\r?\n/).find((line) => line.startsWith('data: '))?.slice(6);
+        if (data) {
+          const notification = JSON.parse(data);
+          assert.equal(notification.method, expected);
+          if (modern) assert.equal(notification.params._meta['io.modelcontextprotocol/subscriptionId'], 51);
+          return notification;
+        }
+      } else {
+        const next = await decoded.read();
+        assert.equal(next.done, false, `Stream closed before ${expected}`);
+        buffer += next.value;
+      }
+    }
+  };
+}
+
+test('an applied provider adapter adds the same read operation to both MCP versions', async (t) => {
+  const original = await readFile(file, 'utf8');
+  const before = (await cli('status')).data.currentVersion;
+  t.after(() => writeFile(file, original));
+  const config = parse(original);
+  const email = 'adapter-reader@example.test';
+  const password = 'test-adapter-passphrase-66';
+  const mailpitPort = await availablePort();
+  process.env.GIS_TEST_MAILPIT = `http://localhost:${mailpitPort}`;
+  const { register, signIn, request } = await import('./access-client.mjs');
+  config.auth = { mode: 'development', secret_file: 'adapter-auth-secret', postgres_password_file: 'adapter-db-password',
+    mailpit_port: mailpitPort, administrator_emails: [email] };
+  for (const key of ['secret_file', 'postgres_password_file']) {
+    await writeFile(join(dirname(file), config.auth[key]), randomBytes(32).toString('hex'), { mode: 0o600 });
+  }
+  const clients = [await connectMcp(gateway), connectModernMcp(gateway)];
+  const name = 'preview_collection';
+  const initialized = JSON.parse(await responseMessage(await mcpInitialize(gateway))).result;
+  assert.equal(initialized.capabilities.tools.listChanged, true);
+  assert.equal((await clients[1]('server/discover')).capabilities.tools.listChanged, true);
+  for (const mcp of clients) assert.ok(!(await mcp('tools/list')).tools.some((tool) => tool.name === name));
+  const [legacy, modern] = await Promise.all([watchToolChanges(t, false), watchToolChanges(t, true)]);
+  const acknowledged = await modern('notifications/subscriptions/acknowledged');
+  assert.equal(acknowledged.params.notifications.toolsListChanged, true);
+  const registry = await createRegistry(t);
+  const custom = await pushImage(registry, 'adapter', 'mcp-operation', false, 'provider-operation-fixture.py');
+  config.providers.preview = { type: 'pygeoapi', image: custom.pinned, environment: { GIS_TEST_ADAPTER_LABEL: 'preview-instance' },
+    api: { protocols: ['features'], scheme: 'http', port: 80, base_path: '/', links: 'canonical', readiness: '/openapi' },
+    mcp_adapter: { id: 'preview', version: 1, operations: [{ name, description: 'Read a preview from a Features publication',
+      protocol: 'features', read: 'publication_get', path: 'mcp-reads/summary', query: ['limit'],
+      input_schema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 4 } }, required: ['limit'] },
+      output_schema: { type: 'object', properties: { collection: { type: 'string' }, sample_size: { type: 'integer' },
+        adapter: { type: 'string' } }, required: ['collection', 'sample_size', 'adapter'] } }] } };
+  const builtIn = config.publications.places.provider;
+  config.providers.constructor = config.providers[builtIn];
+  delete config.providers[builtIn];
+  config.publications.places.provider = 'constructor';
+  config.publications.preview = { ...config.publications.places, provider: 'preview' };
+  const privateOperation = 'private_preview_only';
+  config.providers.hidden = structuredClone(config.providers.preview);
+  config.providers.hidden.mcp_adapter.id = 'hidden-preview';
+  config.providers.hidden.mcp_adapter.operations.push({ ...config.providers.hidden.mcp_adapter.operations[0], name: privateOperation });
+  config.publications['private-preview'] = { ...config.publications.preview, provider: 'hidden', access: 'private' };
+  await applyConfig(config);
+  const nextChange = () => {
+    const events = Promise.all([legacy('notifications/tools/list_changed'), modern('notifications/tools/list_changed')]);
+    // Catch failures while the asynchronous apply is still in progress.
+    events.catch(() => {});
+    return events;
+  };
+  await nextChange();
+  const tools = (mcp) => mcp('tools/list').then(({ tools }) => tools.filter((tool) => tool.name === name));
+  const read = (mcp, publication_id, limit = 1, format = 'json') => mcp('tools/call', { name, arguments: { publication_id, limit } }, format);
+  const readHidden = (mcp, name = privateOperation) => mcp('tools/call', { name, arguments: { publication_id: 'private-preview', limit: 1 } });
+  for (const mcp of clients) {
+    const list = await tools(mcp);
+    assert.equal(list.length, 1);
+    const [tool] = list;
+    assert.ok(tool.inputSchema.required.includes('publication_id'));
+    assert.equal(tool.inputSchema.properties.limit.maximum, 4);
+    assert.deepEqual(tool.outputSchema.required, ['collection', 'sample_size', 'adapter']);
+    assert.deepEqual((await read(mcp, 'preview', 2)).structuredContent,
+      { collection: 'preview', sample_size: 2, adapter: 'preview-instance' });
+    assert.match((await read(mcp, 'private-preview')).content[0].text, /Публикация не найдена/);
+    assert.ok(!(await mcp('tools/list')).tools.some(({ name }) => name === privateOperation));
+    const hidden = await readHidden(mcp);
+    assert.equal(hidden.isError, true);
+    assert.match(hidden.content[0].text, /Публикация не найдена/);
+    assert.deepEqual(hidden, await readHidden(mcp, 'nonexistent_adapter_tool'));
+    const catalog = await mcp('tools/call', { name: 'list_publications', arguments: { operation: name } });
+    assert.deepEqual(catalog.structuredContent.publications.map(({ id }) => id), ['preview']);
+  }
+  await register(email, password);
+  const cookie = await signIn(email, password);
+  const flow = await startMcpAuthorization(`${gateway}/mcp`, 'http://127.0.0.1:8765/callback');
+  const authorize = new URL(flow.authorizationUrl);
+  authorize.searchParams.set('decision', 'allow');
+  const response = await request(authorize.pathname, { method: 'POST', body: authorize.searchParams,
+    headers: { Cookie: cookie, Origin: gateway }, redirect: 'manual' });
+  assert.equal(response.status, 303);
+  const token = (await flow.exchange(response.headers.get('Location'))).access_token;
+  const bearer = { Authorization: `Bearer ${token}` };
+  const authorized = [await connectMcp(gateway, bearer), connectModernMcp(gateway, bearer)];
+  for (const mcp of authorized) {
+    assert.equal((await read(mcp, 'private-preview')).structuredContent.collection, 'private-preview');
+    assert.ok((await mcp('tools/list')).tools.some(({ name }) => name === privateOperation));
+    assert.equal((await readHidden(mcp)).structuredContent.collection, 'private-preview');
+  }
+  assert.equal((await fetch(gateway + '/preview/features/collections/preview/mcp-reads/summary', { method: 'POST' })).status, 404);
+
+  const change = nextChange();
+  config.providers.other = structuredClone(config.providers.preview);
+  delete config.providers.other.api.protocols;
+  Object.assign(config.providers.other.api, { protocol: 'features', public_root: '/etc/caddy/gis' });
+  config.providers.other.environment.GIS_TEST_ADAPTER_LABEL = 'other-instance';
+  config.publications.other = { ...config.publications.preview, provider: 'other' };
+  const stable = await applyConfig(config);
+  for (const mcp of clients) {
+    assert.equal((await tools(mcp)).length, 1);
+    assert.deepEqual((await read(mcp, 'other')).structuredContent,
+      { collection: 'other', sample_size: 1, adapter: 'other-instance' });
+  }
+
+  const conflict = structuredClone(config);
+  conflict.providers.other.mcp_adapter.id = 'other-adapter';
+  conflict.providers.other.mcp_adapter.operations[0].input_schema.properties.limit.maximum = 3;
+  await writeFile(file, stringify(conflict));
+  const rejected = await cli('config', 'plan', file);
+  assert.equal(rejected.code, 'INVALID_CONFIG');
+  assert.match(rejected.data.message, /preview_collection.*preview@1.*other-adapter@1/);
+  assert.equal((await cli('status')).data.currentVersion, stable.planId);
+  conflict.providers.other.mcp_adapter.operations[0].path = '../openapi';
+  await writeFile(file, stringify(conflict));
+  assert.equal((await cli('config', 'plan', file)).code, 'INVALID_CONFIG');
+
+  for (const id of ['preview', 'other', 'hidden']) {
+    config.providers[id].mcp_adapter.version = 2;
+    config.providers[id].mcp_adapter.operations[0].input_schema.properties.limit.maximum = 2;
+  }
+  config.auth.administrator_emails = [];
+  await writeFile(file, stringify(config));
+  const candidate = await cli('config', 'plan', file);
+  assert.equal(candidate.code, 'OK', candidate.data.message);
+  const source = resolve(dirname(file), Object.values(config.sources)[0].path);
+  const data = await readFile(source, 'utf8');
+  try {
+    await writeFile(source, `${data}\n`);
+    assert.equal((await cli('config', 'apply', candidate.data.planId)).code, 'APPLY_FAILED');
+  } finally {
+    await writeFile(source, data);
+  }
+  assert.equal((await cli('status')).data.currentVersion, stable.planId);
+  assert.equal(await Promise.race([change.then(() => 'event'), setTimeout(800, 'unchanged')]), 'unchanged');
+  const schema = await applyConfig(config);
+  await change;
+  for (const mcp of clients) {
+    assert.equal((await tools(mcp))[0].inputSchema.properties.limit.maximum, 2);
+    assert.equal((await read(mcp, 'preview', 3)).isError, true);
+  }
+  for (const mcp of authorized) {
+    assert.match((await read(mcp, 'private-preview')).content[0].text, /Публикация не найдена/);
+    assert.match((await readHidden(mcp)).content[0].text, /Публикация не найдена/);
+  }
+
+  delete config.providers.preview.mcp_adapter;
+  delete config.providers.other.mcp_adapter;
+  delete config.providers.hidden.mcp_adapter;
+  await applyConfig(config);
+  await nextChange();
+  await get('/preview/features/collections/preview/mcp-reads/summary', 404);
+  for (const mcp of clients) {
+    assert.equal((await tools(mcp)).length, 0);
+    const stale = JSON.parse(await read(mcp, 'preview', 1, 'text'));
+    assert.ok(stale.error || stale.result?.isError);
+  }
+  for (const target of [schema.planId, before]) {
+    const rollback = await cli('config', 'plan', '--rollback-to', target);
+    assert.equal(rollback.code, 'OK', rollback.data.message);
+    const applied = await cli('config', 'apply', rollback.data.planId);
+    assert.equal(applied.code, 'OK', applied.data.message);
+    await nextChange();
+    for (const mcp of clients) {
+      const list = await tools(mcp);
+      assert.equal(list.length, target === before ? 0 : 1);
+      if (list.length) assert.equal(list[0].inputSchema.properties.limit.maximum, 2);
+    }
+  }
+});
 
 test('explicit provider prefixes isolate publications moved from the built-in instance', async (t) => {
   const original = await readFile(file, 'utf8');
@@ -195,10 +413,7 @@ test('provider validation rejects unknown instances, unsupported APIs, and overl
 });
 
 async function createRegistry(t) {
-  const listener = createServer();
-  await new Promise((resolve, reject) => listener.once('error', reject).listen(0, '127.0.0.1', resolve));
-  const { port } = listener.address();
-  await new Promise((resolve) => listener.close(resolve));
+  const port = await availablePort();
   const name = `${project}-registry`;
   await docker('run', '-d', '--rm', '--name', name, '-p', `127.0.0.1:${port}:5000`, registryImage);
   t.after(async () => { await docker('stop', name); });
@@ -211,11 +426,13 @@ async function createRegistry(t) {
   throw new Error('Test image registry did not start.');
 }
 
-async function pushImage(registry, version, label, invalid = false) {
+async function pushImage(registry, version, label, invalid = false, extension) {
   const context = await mkdtemp(join(dirname(file), 'provider-image-'));
   const reference = `${registry}/features:${version}`;
   await writeFile(join(context, 'Dockerfile'), `FROM ${base}\nLABEL test.revision=${label}\n` +
-    (invalid ? 'RUN mv /venv/bin/gunicorn /venv/bin/gunicorn.disabled\n' : ''));
+    (invalid ? 'RUN mv /venv/bin/gunicorn /venv/bin/gunicorn.disabled\n' : '') + (extension
+      ? 'COPY extension.py /tmp/extension.py\nRUN cat /tmp/extension.py >> /pygeoapi/pygeoapi/flask_app.py\n' : ''));
+  if (extension) await writeFile(join(context, 'extension.py'), await readFile(join('tests', extension)));
   await docker('build', '-t', reference, context);
   const output = await docker('push', reference);
   const digest = /digest: (sha256:[0-9a-f]{64})/i.exec(output)?.[1];
