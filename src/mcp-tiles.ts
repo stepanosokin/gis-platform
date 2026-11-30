@@ -1,7 +1,8 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { describeTilesetTool, getTileTool } from './mcp-config.js';
-import { checkTile, metadata, readWithinDeadline, tileRequest, tileResult, type TilePublication } from './mcp-tile-read.js';
+import { checkTile, tileResult } from './mcp-tile-read.js';
+import { publicationRequest, readPublicationJson, readWithinDeadline, type McpPublication } from './mcp-publication-read.js';
 import { matrixSet, maxTileMatrix, vectorTileType } from './tiles-profile.js';
 
 const tilingSchemeRelation = 'http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme';
@@ -32,7 +33,7 @@ function tileMatrix(value: string) {
   return Number(value);
 }
 
-export function registerTilesTools(server: McpServer, publications: TilePublication[], confirmation?: string) {
+export function registerTilesTools(server: McpServer, publications: McpPublication[], confirmation?: string) {
   function resource(publicationId: string, matrixSetId: string) {
     const publication = publications.find(({ id }) => id === publicationId);
     if (!publication) throw new Error('Публикация не найдена');
@@ -46,8 +47,8 @@ export function registerTilesTools(server: McpServer, publications: TilePublicat
     inputSchema: tilesetInput,
   }, ({ publication_id, tile_matrix_set_id }, { mcpReq: { signal } }) => readWithinDeadline(signal, 'Tiles', async (deadline) => {
     const { publication, tileset } = resource(publication_id, tile_matrix_set_id);
-    const request = tileRequest(publication, confirmation, deadline, 'Tiles');
-    const description = tilesetMetadata.parse(await metadata(await request(new URL(tileset.href + '?f=json')), 'Tiles'));
+    const request = publicationRequest(publication, confirmation, deadline, 'Tiles');
+    const description = tilesetMetadata.parse(await readPublicationJson(await request(new URL(tileset.href + '?f=json')), 'Tiles'));
     const root = tileset.pathname.slice(0, tileset.pathname.lastIndexOf('/collections/'));
     const definition = description.links.find(({ rel }) => rel === tilingSchemeRelation);
     const definitionUrl = definition && URL.parse(definition.href, tileset);
@@ -61,7 +62,7 @@ export function registerTilesTools(server: McpServer, publications: TilePublicat
     if (!description.links.some(({ rel, type, href }) => rel === 'item' && type === vectorTileType && href === tileTemplate)) {
       throw new Error('Публикация не объявляет доступный шаблон ссылки на MVT');
     }
-    const grid = matrixDefinition.parse(await metadata(await request(definitionUrl), 'Tiles'));
+    const grid = matrixDefinition.parse(await readPublicationJson(await request(definitionUrl), 'Tiles'));
     const matrices = grid.tileMatrices.filter(({ id }) => /^(0|[1-9][0-9]?)$/.test(id) && Number(id) <= maxTileMatrix)
       .map(({ id, matrixWidth, matrixHeight, tileWidth, tileHeight }) =>
         ({ id, width: matrixWidth, height: matrixHeight, tile_width: tileWidth, tile_height: tileHeight }));
@@ -70,7 +71,7 @@ export function registerTilesTools(server: McpServer, publications: TilePublicat
     let tilejson;
     if (alternate) {
       if (alternate.href !== tilejsonUrl) throw new Error('Публикация объявляет недоступную ссылку TileJSON');
-      tilejson = tileJsonDocument.parse(await metadata(await request(new URL(tilejsonUrl)), 'Tiles'));
+      tilejson = tileJsonDocument.parse(await readPublicationJson(await request(new URL(tilejsonUrl)), 'Tiles'));
       if (tilejson.tiles[0] !== tileset.href + '/{z}/{y}/{x}?f=mvt') {
         throw new Error('TileJSON не содержит канонический шаблон этой публикации');
       }
@@ -92,7 +93,7 @@ export function registerTilesTools(server: McpServer, publications: TilePublicat
     if (tile_col < 0 || tile_col >= size) throw new Error(`tile_col: допустимы индексы от 0 до ${size - 1}`);
     const url = new URL(`${tileset.href}/${tile_matrix}/${tile_row}/${tile_col}?f=mvt`);
     const tile = await readWithinDeadline(signal, 'Tiles', async (deadline) =>
-      checkTile(await tileRequest(publication, confirmation, deadline, 'Tiles')(url, vectorTileType), tileTypes, vectorTileType));
+      checkTile(await publicationRequest(publication, confirmation, deadline, 'Tiles')(url, vectorTileType), tileTypes, vectorTileType));
     return tileResult({ url: url.href, ...tile });
   });
 }

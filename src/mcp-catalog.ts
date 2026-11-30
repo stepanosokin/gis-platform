@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { publicationTools, type McpConfiguration } from './mcp-config.js';
+import { describeDggs } from './mcp-dggs.js';
 
 const filters = z.strictObject({
   query: z.string().describe('Подстрока в названии, без учёта регистра').optional(),
@@ -29,7 +30,7 @@ function readCursor(cursor: string) {
 }
 
 export function registerCatalogTools(server: McpServer, publications: McpConfiguration['publications'],
-  reading: Parameters<typeof publicationTools>[1]) {
+  reading: Parameters<typeof publicationTools>[1], confirmation?: string) {
   server.registerTool('list_publications', {
     description: 'Найти доступные публикации по названию, протоколу, экземпляру или инструменту MCP.',
     annotations: { readOnlyHint: true },
@@ -64,12 +65,14 @@ export function registerCatalogTools(server: McpServer, publications: McpConfigu
     description: 'Получить описание, метаданные протокола и имена применимых инструментов MCP.',
     annotations: { readOnlyHint: true },
     inputSchema: z.object({ publication_id: z.string().min(1) }),
-  }, ({ publication_id }) => {
+  }, async ({ publication_id }, { mcpReq: { signal } }) => {
     const publication = publications.find(({ id }) => id === publication_id);
     if (!publication) throw new Error('Публикация не найдена');
     return toolResult({
       ...catalogEntry(publication), description: publication.description,
-      protocol_metadata: publication.protocol_metadata, tools: publicationTools(publication.protocol, reading),
+      protocol_metadata: publication.protocol === 'dggs' && reading.dggsRead
+        ? await describeDggs(publication, signal, confirmation) : publication.protocol_metadata,
+      tools: publicationTools(publication.protocol, reading),
     });
   });
 }

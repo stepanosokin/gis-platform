@@ -382,11 +382,14 @@ ${config.auth ? publicationRoutes(protectedIds, false) + publicationRoutes(publi
 		respond @switching \`{"code":"ServiceUnavailable"}\` 503`;
   const mcpEntries = mcp ? mcpPublications(config) : [];
   const mcpMartinPaths = mcpEntries.filter(({ protocol }) => protocol === 'mvt').map(({ url }) => new URL(url).pathname);
+  const mcpDggsPaths = mcpEntries.filter(({ protocol }) => protocol === 'dggs')
+    .map(({ url }) => new URL(url).pathname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
   const mcpPaths = mcpEntries
     .flatMap(({ url, protocol }) => {
       const collection = new URL(url).pathname;
       if (protocol === 'mvt') return [collection];
       if (protocol === 'maps') return [collection, `${collection}/map`];
+      if (protocol === 'dggs') return [`${collection}/dggs`, `${collection}/dggs/h3`, `${collection}${dggsDataRoute}`];
       if (protocol === 'tiles') {
         const root = collection.slice(0, collection.lastIndexOf('/collections/'));
         return [`${collection}/tiles/${matrixSet}`, `${collection}/tiles/${matrixSet}/*`,
@@ -409,6 +412,10 @@ ${mcpMartinPaths.length ? `	@mcpMartinTile {
 		method GET
 		path_regexp ^(?:${mcpMartinPaths.join('|')})${xyzTileRoute}$
 	}` : ''}
+${mcpDggsPaths.length ? `	@mcpDggsZone {
+		method GET
+		path_regexp ^(?:${mcpDggsPaths.join('|')})${dggsDataRoute}/[0-9a-f]{15}(/data)?$
+	}` : ''}
 ${mcpPostPaths.length ? `	@mcpQueryPost {
 		method POST
 		header Content-Type application/json
@@ -420,6 +427,7 @@ ${switchingGate}
 		request_header -Cookie
 		vars @mcpRead gis_mcp_read_allowed true
 		${mcpMartinPaths.length ? 'vars @mcpMartinTile gis_mcp_read_allowed true' : ''}
+		${mcpDggsPaths.length ? 'vars @mcpDggsZone gis_mcp_read_allowed true' : ''}
 		${mcpPostPaths.length ? 'vars @mcpQueryPost gis_mcp_read_allowed true' : ''}
 		@mcpReadAllowed vars gis_mcp_read_allowed true
 		handle @mcpReadAllowed {
@@ -904,6 +912,7 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
       featureResources: true,
       tilesRead: true,
       mvtRead: true,
+      dggsRead: true,
       ...(config.auth && { oauthResource: mcpResource }),
     };
     await writeFile(join(revisionDirectory, 'mcp.json'), JSON.stringify(mcp));

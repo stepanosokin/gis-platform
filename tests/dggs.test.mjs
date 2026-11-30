@@ -6,9 +6,12 @@ import { get as httpsGet } from 'node:https';
 import { dirname, join, resolve } from 'node:path';
 import { text } from 'node:stream/consumers';
 import { test } from 'node:test';
+import { cellToParent } from 'h3-js';
 import { stringify } from 'yaml';
 import { auth, register, request, signIn } from './access-client.mjs';
 import { measureGateway } from './acceptance-probe.mjs';
+import { connectMcp, connectModernMcp } from './mcp-client.mjs';
+import { startMcpAuthorization } from '../dist/mcp-oauth-client.js';
 
 const gateway = process.env.GIS_TEST_PUBLIC_URL;
 const filename = process.env.GIS_TEST_CONFIG;
@@ -126,6 +129,122 @@ test('pydggsapi serves H3 snapshots through the configured gateway', async (t) =
       }
     });
     outgoing.on('error', fail);
+  });
+
+  await t.test('MCP describes the H3 system and reads zone geometry through both protocol versions', async () => {
+    for (const client of [await connectMcp(gateway), connectModernMcp(gateway)]) {
+      const call = (name, args = {}) => client('tools/call', { name, arguments: { publication_id: 'sparse', ...args } });
+      const { structuredContent: description } = await call('describe_publication');
+      assert.deepEqual(description.tools, ['get_zone_info', 'query_zones', 'get_zone_data']);
+      const systems = description.protocol_metadata;
+      assert.equal(systems.systems_url, gateway + collectionPath('sparse') + '/dggs');
+      assert.equal(systems.systems[0].id, 'h3');
+      assert.equal(systems.systems[0].description, 'H3 discrete global grid');
+      assert.equal(systems.systems[0].resolution, 7);
+      assert.equal(systems.systems[0].uri, 'https://h3geo.org/');
+      assert.ok(systems.systems[0].linkTemplates.some(({ uriTemplate }) =>
+        uriTemplate === `${gateway}${base}/{zoneId}/data`));
+      const { structuredContent: zone } = await call('get_zone_info', { zone_id: fixture.zero });
+      assert.equal(zone.id, fixture.zero);
+      assert.equal(zone.level, 7);
+      assert.deepEqual(zone.geometry, polygon(fixture.cells.sparse[fixture.zero]));
+      assert.ok(zone.links.some(({ href }) => href === `${gateway}${base}/${fixture.zero}/data`));
+    }
+  });
+
+  await t.test('MCP reads H3 windows and relative depths without losing zeros or nulls', async () => {
+    const bbox = [12.28, 45.41, 12.36, 45.47];
+    const broad = [11.8, 45, 12.9, 45.9];
+    const parent = cellToParent(fixture.zero, 6);
+    const nativeParent = await (await get(`${base}/${parent}/data?zone-depth=0-1`)).json();
+    assert.deepEqual(nativeParent.depths, [0, 1]);
+    for (const client of [await connectMcp(gateway), connectModernMcp(gateway)]) {
+      const call = (name, args, id = 'sparse') => client('tools/call', { name, arguments: { publication_id: id, ...args } });
+      const query = (bounds, limit, id) => call('query_zones', { bbox: bounds, zone_level: 7, ...(limit && { limit }) }, id);
+      const { structuredContent: result } = await query(bbox, 10_000);
+      assert.equal(result.type, 'FeatureCollection');
+      assert.deepEqual(result.features.map(({ properties }) => properties.zoneId).sort(), fixture.small.sparse);
+      for (const { geometry, properties: { zoneId } } of result.features) {
+        assert.deepEqual(geometry, polygon(fixture.cells.sparse[zoneId]));
+      }
+      assert.equal((await query(broad, undefined, 'dense')).structuredContent.features.length, 1000);
+      assert.ok((await query(broad, 1, 'dense')).structuredContent.features.length <= 1);
+      assert.deepEqual((await query([-1, 0, 1, 1], 10)).structuredContent.features, []);
+      for (const [kind, value] of [['zero', 0], ['null', null], ['positive', Number.MAX_SAFE_INTEGER]]) {
+        const { structuredContent: data } = await call('get_zone_data', { zone_id: fixture[kind] });
+        assert.equal(data.zoneId, fixture[kind]);
+        assert.deepEqual(data.depths, [0]);
+        assert.deepEqual(data.values['sparse.tally'][0].data, [value]);
+      }
+      for (const depth of ['0-1', [0, 1], '0,1']) {
+        const { structuredContent } = await call('get_zone_data', { zone_id: parent, zone_depth: depth });
+        assert.deepEqual(structuredContent, nativeParent);
+      }
+      assert.deepEqual((await call('get_zone_data', { zone_id: fixture.missing, zone_depth: 0 })).structuredContent,
+        { zoneId: fixture.missing, empty: true, message: 'Нет данных' });
+      assert.equal((await call('get_zone_info', { zone_id: fixture.missing })).structuredContent.empty, true);
+      for (const [tool, args, field] of [
+        ['get_zone_info', { zone_id: 'fffffffffffffff' }, 'zone_id'],
+        ['get_zone_data', { zone_id: fixture.zero, zone_depth: 1 }, 'zone_depth'],
+        ['get_zone_data', { zone_id: parent, zone_depth: '1-0' }, 'zone_depth'],
+        ['query_zones', { bbox, zone_level: 6 }, 'zone_level'],
+        ['query_zones', { bbox: [12, 45, 11, 46], zone_level: 7 }, 'bbox'],
+        ['query_zones', { bbox, zone_level: 7, limit: 100_000 }, 'limit'],
+      ]) {
+        const failure = await call(tool, args);
+        assert.equal(failure.isError, true);
+        assert.match(failure.content[0].text, new RegExp(field));
+      }
+    }
+  });
+
+  await t.test('MCP returns an explicit incomplete DGGS page over the UTF-8 limit', async (boundary) => {
+    const sample = await (await get(`${base}?${bboxQuery('12.28,45.41,12.36,45.47', 1000)}`)).json();
+    assert.ok(sample.features.length);
+    const [entry] = sample.features;
+    entry.properties.label = 'я'.repeat(16 * 1024 * 1024);
+    const large = JSON.stringify({ type: 'FeatureCollection', features: [entry] });
+    assert.ok(Buffer.byteLength(large) > 32 * 1024 * 1024);
+    const payloadFile = join(directory, 'large-dggs.json');
+    await writeFile(payloadFile, large);
+    const provider = docker('compose', '-p', project, 'ps', '-q', 'provider-grids').trim();
+    const network = Object.keys(JSON.parse(docker('inspect', provider))[0].NetworkSettings.Networks)[0];
+    const replacement = `${project}-dggs-boundary`;
+    const waitForProvider = async () => {
+      for (let attempt = 0; attempt < 60; attempt++) {
+        const response = await request('/dggs/docs');
+        await response.body?.cancel();
+        if (response.status === 200) return;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      assert.fail('DGGS provider is unavailable through Caddy');
+    };
+    docker('stop', provider);
+    boundary.after(async () => {
+      try {
+        if (docker('ps', '-aq', '--filter', `name=^${replacement}$`).trim()) docker('rm', '-f', replacement);
+      } finally {
+        docker('start', provider);
+        await waitForProvider();
+      }
+    });
+    docker('run', '-d', '--name', replacement, '--network', network, '--network-alias', 'provider-grids',
+      '--label', `com.docker.compose.project=${project}`, '--label', 'com.docker.compose.service=dggs-boundary',
+      '--mount', `type=bind,src=${payloadFile},dst=/result.json,readonly`,
+      '--mount', `type=bind,src=${resolve('tests/dggs-provider-fixture.py')},dst=/fixture.py,readonly`,
+      '--entrypoint', 'python', image, '/fixture.py');
+    await waitForProvider();
+    for (const client of [await connectMcp(gateway), connectModernMcp(gateway)]) {
+      const result = await client('tools/call', { name: 'query_zones', arguments: {
+        publication_id: 'sparse', bbox: [12.28, 45.41, 12.36, 45.47], zone_level: 7,
+      } });
+      assert.equal(result.isError, undefined, JSON.stringify(result));
+      const { incomplete, url, message, features } = result.structuredContent;
+      assert.equal(incomplete, true);
+      assert.equal(features, undefined);
+      assert.equal(url, `${gateway}${base}?bbox=12.28%2C45.41%2C12.36%2C45.47&zone-level=7&compact-zones=false&geometry=zone-region&f=geojson&limit=1000`);
+      assert.match(message, /32 МиБ.*меньшие окна/);
+    }
   });
 
   await t.test('zone geometries and depth-0 data preserve exact values in the supported range', async () => {
@@ -246,6 +365,23 @@ test('pydggsapi serves H3 snapshots through the configured gateway', async (t) =
     const bearer = { Authorization: `Bearer ${(await token.json()).secret}` };
     await expectVisible(['dense', 'sparse', 'registered-grid', 'private-grid'], bearer);
     await expectAccess('private-grid', 200, bearer);
+    const flow = await startMcpAuthorization(`${gateway}/mcp`, 'http://127.0.0.1:8765/callback');
+    const authorization = new URL(flow.authorizationUrl);
+    const consent = new URLSearchParams(authorization.search);
+    consent.set('decision', 'allow');
+    const accepted = await request(authorization.pathname, {
+      method: 'POST', redirect: 'manual', headers: { Origin: gateway, Cookie: cookie }, body: consent,
+    });
+    assert.equal(accepted.status, 303);
+    const credentials = { Authorization: `Bearer ${(await flow.exchange(accepted.headers.get('Location'))).access_token}` };
+    const mcpClients = [await connectMcp(gateway, credentials), connectModernMcp(gateway, credentials)];
+    const data = (client, publication_id) => client('tools/call', { name: 'get_zone_data',
+      arguments: { publication_id, zone_id: fixture.zero } });
+    for (const client of mcpClients) {
+      const read = (await data(client, 'private-grid')).structuredContent;
+      assert.equal(read.zoneId, fixture.zero);
+      assert.deepEqual(read.values['private-grid.tally'][0].data, [0]);
+    }
     const origin = platform.cors.allowed_origins[0];
     const crossOriginPath = `${zonesPath('private-grid')}/${fixture.zero}/data?zone-depth=0`;
     const preflight = await request(crossOriginPath, { method: 'OPTIONS', headers: {
@@ -292,6 +428,10 @@ test('pydggsapi serves H3 snapshots through the configured gateway', async (t) =
     assert.ok(snapshots.every(({ RW }) => RW === false));
     cli('access', 'revoke', 'private-grid', '--email', email);
     await expectAccess('private-grid', 403, bearer);
+    for (const client of mcpClients) {
+      assert.deepEqual(await data(client, 'private-grid'), await data(client, 'never-published'));
+      assert.equal((await data(client, 'registered-grid')).structuredContent.zoneId, fixture.zero);
+    }
   });
 
   await t.test('CLI validates snapshots and switches and restores versions at the same URL', async () => {

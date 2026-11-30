@@ -12,13 +12,17 @@ export const describeTilesetTool = 'describe_tileset';
 export const getTileTool = 'get_tile';
 export const getTileJsonTool = 'get_tilejson';
 export const getXyzTileTool = 'get_xyz_tile';
+export const getZoneInfoTool = 'get_zone_info';
+export const queryZonesTool = 'query_zones';
+export const getZoneDataTool = 'get_zone_data';
 
-type ReadingTools = { featuresQuery: boolean; mapsRead: boolean; tilesRead: boolean; mvtRead: boolean };
+type ReadingTools = { featuresQuery: boolean; mapsRead: boolean; tilesRead: boolean; mvtRead: boolean; dggsRead: boolean };
 
 export function publicationTools(protocol: Publication['protocol'], tools: ReadingTools) {
   if (protocol === 'features') return [getFeatureTool, ...(tools.featuresQuery ? [queryFeaturesTool] : [])];
   if (protocol === 'tiles' && tools.tilesRead) return [describeTilesetTool, getTileTool];
   if (protocol === 'mvt' && tools.mvtRead) return [getTileJsonTool, getXyzTileTool];
+  if (protocol === 'dggs' && tools.dggsRead) return [getZoneInfoTool, queryZonesTool, getZoneDataTool];
   return protocol === 'maps' && tools.mapsRead ? [getMapTool] : [];
 }
 
@@ -68,6 +72,7 @@ export interface McpConfiguration {
   mapsRead?: true;
   tilesRead?: true;
   mvtRead?: true;
+  dggsRead?: true;
   featureResources?: true;
 }
 
