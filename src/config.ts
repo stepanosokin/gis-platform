@@ -113,6 +113,7 @@ export type AuthConfig = {
   secret_file: string;
   postgres_password_file: string;
   administrator_emails?: string[];
+  registration_enabled?: boolean;
   cli?: AdminConfig;
 } & ({ mode: 'development'; mailpit_port?: number } | { mode: 'production'; smtp: SmtpConfig });
 

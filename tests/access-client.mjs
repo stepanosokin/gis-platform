@@ -5,7 +5,10 @@ const gateway = process.env.GIS_TEST_PUBLIC_URL;
 const mailpit = process.env.GIS_TEST_MAILPIT;
 
 export function request(path, options) {
-  return fetch(new URL(path, gateway), { signal: AbortSignal.timeout(10_000), ...options });
+  const headers = new Headers(options?.headers);
+  // An access test can recreate Caddy between two requests.
+  headers.set('Connection', 'close');
+  return fetch(new URL(path, gateway), { signal: AbortSignal.timeout(10_000), ...options, headers });
 }
 
 export async function auth(endpoint, body, cookie, origin = gateway) {

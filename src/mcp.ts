@@ -1,21 +1,27 @@
 import { readFile } from 'node:fs/promises';
 import { toNodeHandler } from '@modelcontextprotocol/node';
-import { createMcpHandler, McpServer, ProtocolErrorCode } from '@modelcontextprotocol/server';
+import { bearerAuthChallengeResponse, createMcpHandler, McpServer, OAuthError, OAuthErrorCode, ProtocolErrorCode,
+  verifyBearerToken } from '@modelcontextprotocol/server';
 import express from 'express';
 import { readFeaturesConfig } from './config.js';
 import { mcpPublications, type McpConfiguration } from './mcp-config.js';
 import { registerCatalogTools } from './mcp-catalog.js';
 import { registerFeaturesTool } from './mcp-features.js';
+import { mcpBearerToken, mcpIdentityPath, mcpProtectedResource, mcpReadScope } from './mcp-auth-contract.js';
 
 const settings = JSON.parse(await readFile('/etc/gis/mcp.json', 'utf8')) as
-  McpConfiguration | { origin: string; catalogVersion?: undefined };
+  McpConfiguration | { origin: string; catalogVersion?: undefined } |
+  { origin: string; catalogVersion: 1; publications: Omit<McpConfiguration['publications'][number], 'access'>[] };
 const { origin } = settings;
 // Recovery can start a revision prepared before the catalog was introduced.
 const publications = settings.catalogVersion === undefined
-  ? mcpPublications((await readFeaturesConfig('/etc/gis/platform.yaml')).config)
-  : settings.publications;
+  ? mcpPublications((await readFeaturesConfig('/etc/gis/platform.yaml')).config).filter(({ access }) => access === 'public')
+  : settings.catalogVersion === 1 ? settings.publications.map((publication) => ({ ...publication, access: 'public' as const }))
+    : settings.publications;
 publications.sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
-const features = publications.filter(({ protocol }) => protocol === 'features');
+const resource = settings.catalogVersion === 2 && settings.oauthResource ? new URL(settings.oauthResource) : null;
+const resourceMetadataUrl = new URL(mcpProtectedResource, origin).href;
+const publicPublications = publications.filter(({ access }) => access === 'public');
 const app = express();
 app.disable('x-powered-by');
 app.use((_req, res, next) => {
@@ -25,18 +31,58 @@ app.use((_req, res, next) => {
 
 const legacyVersion = '2025-11-25';
 const supportedVersions = ['2026-07-28', legacyVersion];
-const handler = createMcpHandler(({ era }) => {
+const handler = createMcpHandler(({ era, authInfo }) => {
   const server = new McpServer({ name: 'GIS Platform', version: '0.1.0' }, {
     capabilities: { tools: {} },
     supportedProtocolVersions: era === 'legacy' ? [legacyVersion] : supportedVersions,
   });
-  registerCatalogTools(server, publications);
-  if (features.length) registerFeaturesTool(server, features);
+  const allowed = authInfo?.extra?.allowed;
+  const visible = allowed instanceof Set ? publications.filter(({ id }) => allowed.has(id)) : publicPublications;
+  const features = visible.filter(({ protocol }) => protocol === 'features');
+  const confirmation = authInfo?.extra?.confirmation;
+  registerCatalogTools(server, visible);
+  if (features.length) registerFeaturesTool(server, features, typeof confirmation === 'string' ? confirmation : undefined);
   return server;
 });
 
 const handleMcp = toNodeHandler({
   async fetch(request, options) {
+    const authorization = request.headers.get('Authorization');
+    if (resource && authorization !== null) {
+      try {
+        if (!mcpBearerToken(authorization)) {
+          throw new OAuthError(OAuthErrorCode.InvalidToken, 'The access token is invalid.');
+        }
+        const authInfo = await verifyBearerToken(authorization, {
+          expectedResource: resource, requiredScopes: [mcpReadScope], resourceMetadataUrl,
+          verifier: {
+            async verifyAccessToken(token) {
+              const identity = await fetch(new URL(mcpIdentityPath, 'http://access:3000'), {
+                headers: { Authorization: `Bearer ${token}` }, redirect: 'error',
+                signal: AbortSignal.any([request.signal, AbortSignal.timeout(3000)]),
+              });
+              if (identity.status === 401) {
+                await identity.body?.cancel();
+                throw new OAuthError(OAuthErrorCode.InvalidToken, 'The access token is invalid.');
+              }
+              if (!identity.ok) {
+                await identity.body?.cancel();
+                throw new Error('The authorization server is unavailable.');
+              }
+              const { clientId, resource, expiresAt, allowed, confirmation } = await identity.json();
+              return { token, clientId, resource: new URL(resource), expiresAt, scopes: [mcpReadScope],
+                extra: { allowed: new Set<string>(allowed), confirmation } };
+            },
+          },
+        });
+        options = { ...options, authInfo };
+      } catch (error) {
+        if (error instanceof OAuthError) {
+          return bearerAuthChallengeResponse(error, { resourceMetadataUrl, requiredScopes: [mcpReadScope] });
+        }
+        return Response.json({ error: 'temporarily_unavailable' }, { status: 503 });
+      }
+    }
     const response = await handler.fetch(request, options);
     const discovery = response.status === 200 && request.headers.get('Mcp-Method') === 'server/discover';
     if (!discovery && response.status !== 400) return response;

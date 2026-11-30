@@ -6,6 +6,7 @@ import { mcpUrl } from './mcp-config.js';
 export interface Landing {
   origin: string;
   accounts: boolean;
+  registrationEnabled?: boolean;
   mcpUrl?: string | null;
   providers: { id: string; url?: string; pages: { protocol: string; url: string }[] }[];
   publications: { id: string; title: string; url: string; access: Publication['access'] }[];
@@ -32,7 +33,8 @@ export function landingFor(config: FeaturesConfig): Landing {
     const path = route.protocol === 'dggs' ? `${root}/docs` : `${root}?f=html`;
     provider?.pages.push({ protocol: route.protocol, url: new URL(path, config.publicUrl).href });
   }
-  return { origin: new URL(config.publicUrl).origin, accounts: Boolean(config.auth), mcpUrl: mcpUrl(config), providers,
+  return { origin: new URL(config.publicUrl).origin, accounts: Boolean(config.auth),
+    registrationEnabled: config.auth?.registration_enabled, mcpUrl: mcpUrl(config), providers,
     publications: entries.map(([id, publication]) => ({ id, title: publication.title, access: publication.access,
       url: publicationUrl(config, id, publication) })) };
 }
@@ -44,7 +46,8 @@ const list = (items: string[], empty: string) => items.length
   ? `<ul>${items.map((item) => `<li>${item}</li>`).join('')}</ul>` : `<p>${empty}</p>`;
 
 export function landingPage(landing: Landing, reader: PublicationReader | null = null, showMcp = false) {
-  const accounts = landing.accounts ? `<nav aria-label="Учётная запись">${link(new URL('/account/register', landing.origin).href, 'Регистрация')}
+  const accounts = landing.accounts ? `<nav aria-label="Учётная запись">${landing.registrationEnabled === false ? '' :
+    link(new URL('/account/register', landing.origin).href, 'Регистрация')}
 ${link(new URL('/account/login', landing.origin).href, 'Вход')}</nav>` : '';
   const providers = list(landing.providers.map(({ id, url, pages }) => {
     if (url) return link(url, id);

@@ -6,11 +6,22 @@ const passwordField = (name: string, label: string, autocomplete: string) =>
   `<label>${label}<input name="${name}" type="password" autocomplete="${autocomplete}" maxlength="128" required></label>`;
 const nameField = '<label>Display name<input name="name" autocomplete="nickname" maxlength="120" required></label>';
 
-function form(endpoint: string, fields: string, button: string) {
-  return `<form method="post" action="/api/auth/${endpoint}">${fields}<button>${button}</button></form>`;
+function form(endpoint: string, fields: string, button: string, next?: string) {
+  const continuation = next ? ` data-next="${escapeHtml(next)}"` : '';
+  return `<form method="post" action="/api/auth/${endpoint}"${continuation}>${fields}<button>${button}</button></form>`;
 }
 
-export function page(title: string, content: string, script = false, serviceRoot = '/features') {
+export function loginForm(next?: string) {
+  return form('sign-in/email', emailField + passwordField('password', 'Password', 'current-password'), 'Sign in', next) +
+    '<p><a href="/account/forgot-password">Forgot password?</a></p>';
+}
+
+export function accountPagePolicy(callbackOrigin?: string) {
+  const formAction = callbackOrigin ? `'self' ${callbackOrigin}` : "'self'";
+  return `default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`;
+}
+
+export function page(title: string, content: string, script = false, serviceRoot = '/features', registrationEnabled = true) {
   const serviceLabel = serviceRoot.endsWith('/features') ? 'Features' : 'Service';
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -24,7 +35,7 @@ export function page(title: string, content: string, script = false, serviceRoot
   button{justify-self:start;color:white;background:#245344;border-color:#245344;cursor:pointer}
   [role=status]{min-height:1.5em}
 </style></head>
-<body><main><nav aria-label="Platform"><a href="${escapeHtml(serviceRoot)}">${serviceLabel}</a><a href="/account/login">Sign in</a><a href="/account/register">Register</a><a href="/account/profile">Profile</a></nav>
+<body><main><nav aria-label="Platform"><a href="${escapeHtml(serviceRoot)}">${serviceLabel}</a><a href="/account/login">Sign in</a>${registrationEnabled ? '<a href="/account/register">Register</a>' : ''}<a href="/account/profile">Profile</a></nav>
 <h1>${title}</h1>${content}${script ? '<p role="status" aria-live="polite"></p><noscript>Enable JavaScript to submit this form.</noscript><script type="module" src="/account/form.js"></script>' : ''}
 </main></body></html>`;
 }
@@ -57,7 +68,7 @@ for (const form of document.querySelectorAll('form')) form.addEventListener('sub
       status.textContent = error.message || 'Request failed. Try again.';
       return;
     }
-    if (form.action.endsWith('/sign-in/email')) location.assign(${JSON.stringify(`${featuresRoot}/collections`)});
+    if (form.action.endsWith('/sign-in/email')) location.assign(form.dataset.next || ${JSON.stringify(`${featuresRoot}/collections`)});
     else if (form.action.endsWith('/update-user')) status.textContent = 'Display name updated.';
     else if (form.action.endsWith('/sign-out')) location.assign('/account/login');
     else if (form.action.endsWith('/change-password')) location.assign('/account/profile');
@@ -154,19 +165,19 @@ form.addEventListener('submit', async (event) => {
 refresh().catch((error) => { status.textContent = error.message; });
 `;
 
-export function mountAccountPages(app: Express, featuresRoot = '/features') {
-  const render = (title: string, content: string, script = false) => page(title, content, script, featuresRoot);
+export function mountAccountPages(app: Express, featuresRoot = '/features', registrationEnabled = true) {
+  const render = (title: string, content: string, script = false) => page(title, content, script, featuresRoot, registrationEnabled);
   app.use('/account', (_req, res, next) => {
-    res.set('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+    res.set('Content-Security-Policy', accountPagePolicy());
     res.set('Referrer-Policy', 'no-referrer');
     next();
   });
   app.get('/account', (_req, res) => res.redirect('/account/login'));
-  app.get('/account/register', (_req, res) => res.send(render('Register', form('sign-up/email',
-    nameField + emailField + passwordField('password', 'Password', 'new-password'), 'Create account'), true)));
-  app.get('/account/login', (_req, res) => res.send(render('Sign in', form('sign-in/email',
-    emailField + passwordField('password', 'Password', 'current-password'), 'Sign in') +
-    '<p><a href="/account/forgot-password">Forgot password?</a></p>', true)));
+  if (registrationEnabled) {
+    app.get('/account/register', (_req, res) => res.send(render('Register', form('sign-up/email',
+      nameField + emailField + passwordField('password', 'Password', 'new-password'), 'Create account'), true)));
+  }
+  app.get('/account/login', (_req, res) => res.send(render('Sign in', loginForm(), true)));
   app.get('/account/check-email', (_req, res) => res.send(render('Check your email',
     '<p>If the address is eligible, we sent a link to confirm it.</p>')));
   app.get('/account/verified', (req, res) => res.send(req.query.error

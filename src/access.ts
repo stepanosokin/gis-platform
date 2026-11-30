@@ -22,6 +22,8 @@ import { validTokenId, type AdminPermission } from './admin-command.js';
 import { CliError } from './cli-result.js';
 import { authorizePersonalToken, listPersonalTokens, preparePersonalTokens, publicationBearer, revokePersonalToken,
   tokenLifetime, tokenNameLimit } from './personal-tokens.js';
+import { mcpIdentityHeader } from './mcp-auth-contract.js';
+import { mcpIdentityUser, mountMcpAuthorization, prepareMcpAuthorization } from './mcp-oauth.js';
 
 interface Settings {
   origin: string;
@@ -36,6 +38,8 @@ interface Settings {
   version?: string;
   managedFeatures?: boolean;
   publicationHealth?: Record<string, PublicationHealth>;
+  mcpResource?: string;
+  registrationEnabled?: boolean;
 }
 
 const settings = JSON.parse(await readFile('/etc/gis/access.json', 'utf8')) as Settings;
@@ -44,6 +48,8 @@ const publicationModes = new Map(Object.entries(settings.publications));
 const hasProtectedPublications = [...publicationModes.values()].some((mode) => mode !== 'public');
 const secureCookies = new URL(settings.origin).protocol === 'https:';
 const readSecret = async (name: string) => (await readFile(`/run/secrets/${name}`, 'utf8')).replace(/\n+$/, '');
+const authSecret = (await readSecret('auth_secret')).trim();
+const registrationEnabled = settings.registrationEnabled !== false;
 const pool = new Pool({ host: 'postgres', user: 'gis', database: 'gis',
   password: await readSecret('postgres_password'), connectionTimeoutMillis: 2000, query_timeout: 3000 });
 pool.on('error', () => console.error('PostgreSQL connection is unavailable.'));
@@ -66,7 +72,7 @@ function sendLink(to: string, subject: string, url: string) {
 const auth = betterAuth({
   appName: 'GIS Platform',
   baseURL: settings.origin,
-  secret: (await readSecret('auth_secret')).trim(),
+  secret: authSecret,
   database: pool,
   plugins: [apiKey({ defaultKeyLength: 48, requireName: true, maximumNameLength: tokenNameLimit, enableMetadata: true,
     startingCharactersConfig: { shouldStore: false },
@@ -74,6 +80,7 @@ const auth = betterAuth({
     rateLimit: { enabled: false } })],
   emailAndPassword: {
     enabled: true,
+    disableSignUp: !registrationEnabled,
     requireEmailVerification: true,
     revokeSessionsOnPasswordReset: true,
     async sendResetPassword({ user, token }) {
@@ -142,6 +149,7 @@ const { runMigrations } = await getMigrations(auth.options);
 await runMigrations();
 await prepareAccessStore(pool);
 await preparePersonalTokens(pool);
+if (settings.mcpResource) await prepareMcpAuthorization(pool);
 if (settings.operators) {
   await startAdminServer(pool, { operators: settings.operators, version: settings.version ?? 'unknown',
     publications: publicationModes, publicationTitles: settings.publicationTitles ?? {}, administratorEmails,
@@ -157,7 +165,7 @@ app.use((_req, res, next) => {
   res.set('X-Content-Type-Options', 'nosniff');
   next();
 });
-mountAccountPages(app, settings.featuresRoot);
+mountAccountPages(app, settings.featuresRoot, registrationEnabled);
 const authHandler = toNodeHandler(auth);
 async function readSession(req: Request) {
   return auth.api.getSession({ headers: fromNodeHeaders(req.headers), query: { disableRefresh: true } });
@@ -166,7 +174,25 @@ function activeSession(session: Awaited<ReturnType<typeof readSession>>) {
   return session?.user.emailVerified && session.user.active ? session : null;
 }
 
+if (settings.mcpResource) {
+  mountMcpAuthorization(app, pool, {
+    resource: settings.mcpResource, secret: authSecret, registrationEnabled, featuresRoot: settings.featuresRoot,
+    readSessionUser: async (req) => activeSession(await readSession(req))?.user.id,
+    readablePublications: async (userId) => {
+      const reader = await readPublicationReader(pool, userId, administratorEmails);
+      return [...publicationModes].flatMap(([id, mode]) => publicationAccess(mode, id, reader) === 200 ? [id] : []);
+    },
+  });
+}
+
 async function readPublicationIdentity(req: Request, publication?: readonly [string, Publication['access']]) {
+  const confirmation = req.get(mcpIdentityHeader);
+  if (confirmation !== undefined) {
+    const userId = settings.mcpResource && await mcpIdentityUser(pool, settings.mcpResource, authSecret, confirmation);
+    if (!userId) return null;
+    const reader = await readPublicationReader(pool, userId, administratorEmails);
+    return reader?.emailVerified ? { reader, userId, tokenId: undefined } : null;
+  }
   const secret = publicationBearer(req);
   if (secret !== undefined) {
     if (secret) return authorizePersonalToken(pool, secret, administratorEmails, publication ? [publication] : publicationModes);

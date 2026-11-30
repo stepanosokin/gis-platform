@@ -34,9 +34,9 @@ export function modernMcpRequest(gateway, method, { params, headers, version = m
   });
 }
 
-export function connectModernMcp(gateway) {
+export function connectModernMcp(gateway, headers) {
   return async (method, params) => {
-    const response = await modernMcpRequest(gateway, method, { params });
+    const response = await modernMcpRequest(gateway, method, { params, headers });
     assert.equal(response.status, 200);
     const { result } = JSON.parse(await responseMessage(response));
     assert.equal(result.resultType, 'complete');
@@ -61,7 +61,7 @@ export function mcpInitialize(gateway, protocolVersion = mcpVersion) {
   } });
 }
 
-export async function connectMcp(gateway) {
+export async function connectMcp(gateway, headers) {
   const initialize = await mcpInitialize(gateway);
   assert.equal(initialize.status, 200);
   assert.equal(JSON.parse(await responseMessage(initialize)).result.protocolVersion, mcpVersion);
@@ -71,7 +71,7 @@ export async function connectMcp(gateway) {
   assert.equal(await ready.text(), '');
   let id = 1;
   return async (method, params, format = 'json') => {
-    const response = await mcpRequest(gateway, method, { ...connection, id: ++id, params });
+    const response = await mcpRequest(gateway, method, { ...connection, id: ++id, params, headers });
     assert.equal(response.status, 200);
     const message = await responseMessage(response);
     if (format === 'text') return message;

@@ -35,18 +35,19 @@ function protocolMetadata(config: FeaturesConfig, publication: Publication, url:
 }
 
 export function mcpPublications(config: FeaturesConfig) {
-  return publicationEntries(config).filter(([, { access }]) => access === 'public').map(([id, publication]) => {
-    const { title, protocol, provider, description, extent } = publication;
+  return publicationEntries(config).map(([id, publication]) => {
+    const { title, protocol, provider, description, extent, access } = publication;
     const url = publicationUrl(config, id, publication);
-    return { id, title, protocol, provider, url, description,
+    return { id, title, protocol, provider, url, description, access,
       protocol_metadata: { bbox: extent, ...protocolMetadata(config, publication, url) } };
   });
 }
 
 export interface McpConfiguration {
   origin: string;
-  catalogVersion: 1;
+  catalogVersion: 2;
   publications: ReturnType<typeof mcpPublications>;
+  oauthResource?: string;
 }
 
 export async function hasMcp(directory: string) {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { get } from 'node:http';
@@ -9,13 +10,178 @@ import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { parse, stringify } from 'yaml';
 import { auth, cookieFrom, emailLink, register, request, session, signIn } from './access-client.mjs';
-import { connectMcp, connectModernMcp } from './mcp-client.mjs';
+import { connectMcp, connectModernMcp, mcpRequest, mcpVersion, modernMcpRequest } from './mcp-client.mjs';
+import { startMcpAuthorization } from '../dist/mcp-oauth-client.js';
 
 const gateway = process.env.GIS_TEST_PUBLIC_URL;
 const privateCollection = '/pygeoapi/features/collections/private-places';
 const items = `${privateCollection}/items/central?f=json`;
 const publicItems = '/pygeoapi/features/collections/places/items/central?f=json';
 const password = 'private-password-16';
+const callback = 'http://127.0.0.1:8765/callback';
+
+test('MCP OAuth advertises the deployed issuer and exact resource through the public gateway', async () => {
+  const resourceResponse = await request('/.well-known/oauth-protected-resource/mcp');
+  assert.equal(resourceResponse.status, 200);
+  const resource = await resourceResponse.json();
+  assert.equal(resource.resource, `${gateway}/mcp`);
+  assert.deepEqual(resource.authorization_servers, [gateway]);
+  const metadataResponse = await request('/.well-known/oauth-authorization-server');
+  assert.equal(metadataResponse.status, 200);
+  const metadata = await metadataResponse.json();
+  assert.equal(metadata.issuer, gateway);
+  assert.equal(metadata.authorization_endpoint, `${gateway}/account/oauth/authorize`);
+  assert.equal(metadata.token_endpoint, `${gateway}/api/auth/oauth/token`);
+  assert.deepEqual(metadata.code_challenge_methods_supported, ['S256']);
+  assert.equal(metadata.authorization_response_iss_parameter_supported, true);
+  assert.equal((await request('/internal/mcp/identity')).status, 404);
+});
+
+async function authorizeMcp(authorizationUrl, cookie, overrides = {}, origin = gateway) {
+  const url = new URL(authorizationUrl);
+  const parameters = new URLSearchParams(url.search);
+  for (const [name, value] of Object.entries({ decision: 'allow', ...overrides })) parameters.set(name, value);
+  return request(url.pathname, {
+    method: 'POST', redirect: 'manual', headers: { Origin: origin, Cookie: cookie },
+    body: parameters,
+  });
+}
+
+const featureCall = (publication_id) => ({ name: 'get_feature', arguments: { publication_id, feature_id: 'central' } });
+
+test('MCP OAuth lets a browser-confirmed user read with current permissions on both versions', async () => {
+  const flow = await startMcpAuthorization(`${gateway}/mcp`, callback);
+  const begin = await request(flow.authorizationUrl);
+  assert.equal(begin.status, 200);
+  const signInPage = await begin.text();
+  assert.match(signInPage, /data-next="\/account\/oauth\/authorize\?/);
+  assert.match(signInPage, /Register in a new tab/);
+  const email = 'mcp-reader@example.test';
+  assert.equal((await auth('sign-up/email', { email, password, name: 'MCP Reader' })).status, 200);
+  assert.equal((await auth('sign-in/email', { email, password })).status, 403);
+  const verification = await emailLink(email, '/api/auth/verify-email');
+  assert.equal((await request(verification)).status, 200);
+  const cookie = await signIn(email, password);
+  const consent = await request(flow.authorizationUrl, { headers: { Cookie: cookie } });
+  assert.equal(consent.status, 200);
+  assert.match(consent.headers.get('Content-Security-Policy'), /; form-action 'self' http:\/\/127\.0\.0\.1:8765;/);
+  assert.equal(consent.headers.get('Referrer-Policy'), 'same-origin');
+  assert.match(await consent.text(), /<button name="decision" value="allow">Authorize<\/button>/);
+  assert.equal((await authorizeMcp(flow.authorizationUrl, cookie, {}, 'https://other.example.test')).status, 403);
+  const denied = await authorizeMcp(flow.authorizationUrl, cookie, { decision: 'deny' });
+  assert.equal(denied.status, 303);
+  const deniedUrl = new URL(denied.headers.get('Location'));
+  assert.equal(deniedUrl.searchParams.get('error'), 'access_denied');
+  assert.equal(deniedUrl.searchParams.get('iss'), gateway);
+  const accepted = await authorizeMcp(flow.authorizationUrl, cookie);
+  assert.equal(accepted.status, 303);
+  const result = new URL(accepted.headers.get('Location'));
+  const code = result.searchParams.get('code');
+  assert.ok(code);
+  assert.equal(result.searchParams.get('iss'), gateway);
+  const mismatched = new URL(result);
+  mismatched.searchParams.set('iss', `${gateway}/`);
+  await assert.rejects(flow.exchange(mismatched.href), /invalid issuer/);
+  mismatched.searchParams.delete('iss');
+  await assert.rejects(flow.exchange(mismatched.href), /invalid issuer/);
+  mismatched.searchParams.set('iss', gateway);
+  mismatched.searchParams.set('state', 'another-request');
+  await assert.rejects(flow.exchange(mismatched.href), /does not match this request/);
+  const { access_token, expires_in, token_type } = await flow.exchange(result.href);
+  assert.equal(expires_in, 900);
+  assert.equal(token_type, 'Bearer');
+  assert.equal((await request(items, bearer(access_token))).status, 401);
+
+  const personal = await createToken(cookie, 'Direct gateway');
+  const headers = bearer(access_token).headers;
+  const clients = [await connectMcp(gateway, headers), connectModernMcp(gateway, headers)];
+  const catalog = async (mcp) => (await mcp('tools/call', { name: 'list_publications' })).structuredContent;
+  const ids = ({ publications }) => publications.map(({ id }) => id);
+  for (const mcp of clients) {
+    assert.deepEqual(ids(await catalog(mcp)), ['places', 'registered-places']);
+    assert.equal((await mcp('tools/call', featureCall('registered-places'))).structuredContent.id, 'central');
+    const hidden = await mcp('tools/call', featureCall('private-places'));
+    assert.equal(hidden.isError, true);
+    assert.deepEqual(hidden, await mcp('tools/call', featureCall('unknown-places')));
+  }
+  cli(['access', 'grant', 'private-places', '--email', email]);
+  assert.equal((await request(items, bearer(personal.secret))).status, 200);
+  assert.equal((await request(items, { headers: {
+    ...bearer(personal.secret).headers, 'X-GIS-MCP-Identity': 'ignored-at-public-ingress',
+  } })).status, 200);
+  for (const mcp of clients) {
+    assert.deepEqual(ids(await catalog(mcp)), ['places', 'private-places', 'registered-places']);
+    const feature = await mcp('tools/call', featureCall('private-places'));
+    assert.equal(feature.structuredContent.id, 'central');
+    const description = await mcp('tools/call', { name: 'describe_publication', arguments: { publication_id: 'private-places' } });
+    assert.equal(description.structuredContent.url, `${gateway}${privateCollection}`);
+    const observed = JSON.stringify({ feature, description });
+    for (const secret of [password, code, access_token, personal.secret]) assert.equal(observed.includes(secret), false);
+  }
+  cli(['access', 'revoke', 'private-places', '--email', email]);
+  for (const mcp of clients) {
+    assert.deepEqual(ids(await catalog(mcp)), ['places', 'registered-places']);
+    assert.deepEqual(await mcp('tools/call', featureCall('private-places')), await mcp('tools/call', featureCall('unknown-places')));
+  }
+  const forged = await request(items, { headers: { 'X-GIS-MCP-Identity': 'forged' } });
+  assert.equal(forged.status, 401);
+
+  for (const headers of [bearer(personal.secret).headers, bearer('unknown-token').headers]) {
+    const params = featureCall('private-places');
+    const responses = await Promise.all([
+      mcpRequest(gateway, 'tools/call', { id: 2, version: mcpVersion, headers, params }),
+      modernMcpRequest(gateway, 'tools/call', { headers, params }),
+    ]);
+    for (const response of responses) {
+      assert.equal(response.status, 401);
+      assert.match(response.headers.get('WWW-Authenticate'), /error="invalid_token"/);
+      assert.match(response.headers.get('WWW-Authenticate'), /oauth-protected-resource\/mcp"/);
+      await response.body?.cancel();
+    }
+  }
+});
+
+test('MCP OAuth binds one-use authorization codes to the resource, redirect and PKCE verifier', async () => {
+  const email = 'mcp-pkce@example.test';
+  await register(email, password);
+  const cookie = await signIn(email, password);
+  const verifier = randomBytes(32).toString('base64url');
+  const url = new URL('/account/oauth/authorize', gateway);
+  url.search = new URLSearchParams({
+    client_id: 'gis-platform-local', redirect_uri: callback, response_type: 'code',
+    resource: `${gateway}/mcp`, code_challenge_method: 'S256',
+    code_challenge: createHash('sha256').update(verifier).digest('base64url'), state: 'pkce-flow',
+  }).toString();
+  const foreign = await authorizeMcp(url.href, cookie, { redirect_uri: 'https://example.test/callback' });
+  assert.equal(foreign.status, 400);
+  assert.equal(foreign.headers.get('Location'), null);
+  const deniedResource = await authorizeMcp(url.href, cookie, { resource: `${gateway}/other` });
+  const deniedRedirect = new URL(deniedResource.headers.get('Location'));
+  assert.equal(deniedRedirect.searchParams.get('error'), 'invalid_target');
+  assert.equal(deniedRedirect.searchParams.get('iss'), gateway);
+  const accepted = await authorizeMcp(url.href, cookie);
+  assert.equal(accepted.status, 303);
+  const code = new URL(accepted.headers.get('Location')).searchParams.get('code');
+  const exchange = (overrides = {}) => request('/api/auth/oauth/token', {
+    method: 'POST', body: new URLSearchParams({
+      grant_type: 'authorization_code', client_id: 'gis-platform-local', redirect_uri: callback,
+      resource: `${gateway}/mcp`, code, code_verifier: verifier, ...overrides,
+    }),
+  });
+  for (const [change, expected] of [
+    [{ code_verifier: 'A'.repeat(43) }, 'invalid_grant'],
+    [{ redirect_uri: 'http://127.0.0.1:8766/callback' }, 'invalid_grant'],
+    [{ resource: `${gateway}/other` }, 'invalid_target'],
+  ]) {
+    const result = await exchange(change);
+    assert.equal(result.status, 400);
+    assert.equal((await result.json()).error, expected);
+  }
+  const concurrent = await Promise.all([exchange(), exchange()]);
+  assert.deepEqual(concurrent.map(({ status }) => status).sort(), [200, 400]);
+  await Promise.all(concurrent.map(({ body }) => body?.cancel()));
+  assert.equal((await (await exchange()).json()).error, 'invalid_grant');
+});
 
 test('anonymous MCP hides a configured private publication from the catalog and from direct tool calls', async () => {
   const home = await request('/', { headers: { Cookie: 'gis.session_token=invalid' } });
@@ -396,8 +562,18 @@ test('a confirmed administrator can read all modes and an ordinary account lacks
   assert.ok((await api.json()).paths['/collections/other-private/items']);
   const head = await request(items, { method: 'HEAD', headers: { Cookie: administrator } });
   assert.equal(head.status, 200);
+  const flow = await startMcpAuthorization(`${gateway}/mcp`, callback);
+  const approval = await authorizeMcp(flow.authorizationUrl, administrator);
+  assert.equal(approval.status, 303);
+  const { access_token } = await flow.exchange(approval.headers.get('Location'));
+  const headers = bearer(access_token).headers;
+  for (const mcp of [await connectMcp(gateway, headers), connectModernMcp(gateway, headers)]) {
+    assert.equal((await mcp('tools/call', featureCall('private-places'))).structuredContent.id, 'central');
+    assert.equal((await mcp('tools/call', featureCall('other-private'))).structuredContent.id, 'central');
+  }
   cli(['users', 'block', '--email', 'administrator@example.test']);
   assert.equal((await request(items, { headers: { Cookie: administrator } })).status, 403);
+  assert.equal((await modernMcpRequest(gateway, 'tools/call', { headers, params: featureCall('private-places') })).status, 401);
   const users = cli(['users', 'list']).users;
   assert.deepEqual(publications(users.find(({ email }) => email === 'administrator@example.test')), ['places']);
   cli(['users', 'unblock', '--email', 'administrator@example.test']);
@@ -931,6 +1107,37 @@ test('the MCP catalog continues filtered pages against the current deployment on
     assert.deepEqual(pageIds(continued), [ids[2]]);
     assert.equal(continued.publications[0].title, 'Revised Catalog title');
     assert.deepEqual((await list(modern, next)).structuredContent, continued);
+  } finally {
+    cli(['config', 'apply', cli(['config', 'plan', '--rollback-to', currentVersion]).planId]);
+  }
+});
+
+test('MCP OAuth still signs in an existing account when self-registration is disabled', async () => {
+  const email = 'mcp-existing@example.test';
+  await register(email, password);
+  const { currentVersion } = cli(['status']);
+  const plan = await planPrivateConfig(({ auth }) => { auth.registration_enabled = false; });
+  cli(['config', 'apply', plan.planId]);
+  try {
+    const registration = await request('/account/register');
+    assert.equal(registration.status, 404);
+    assert.doesNotMatch(await (await request('/')).text(), /\/account\/register/);
+    const signup = await auth('sign-up/email', { email: 'mcp-disabled@example.test', password, name: 'Disabled' });
+    assert.equal(signup.status, 400);
+    const flow = await startMcpAuthorization(`${gateway}/mcp`, callback);
+    const begin = await request(flow.authorizationUrl);
+    assert.equal(begin.status, 200);
+    const login = await begin.text();
+    assert.match(login, /Sign in to authorize MCP/);
+    assert.doesNotMatch(login, /\/account\/register/);
+    const cookie = await signIn(email, password);
+    const consent = await authorizeMcp(flow.authorizationUrl, cookie);
+    assert.equal(consent.status, 303);
+    const { access_token } = await flow.exchange(consent.headers.get('Location'));
+    const headers = bearer(access_token).headers;
+    for (const mcp of [await connectMcp(gateway, headers), connectModernMcp(gateway, headers)]) {
+      assert.equal((await mcp('tools/call', featureCall('registered-places'))).structuredContent.id, 'central');
+    }
   } finally {
     cli(['config', 'apply', cli(['config', 'plan', '--rollback-to', currentVersion]).planId]);
   }

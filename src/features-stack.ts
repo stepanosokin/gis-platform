@@ -23,6 +23,8 @@ import { dggsConfig, dggsDataRoute, dggsDepthPattern, dggsDepthQueryPattern, dgg
 import { healthUrl, publicationChecks, publicationHealth } from './publication-health.js';
 import { GatewayTlsError, gatewayTlsFiles, gatewayTlsProbe, inspectGatewayTls } from './gateway-tls.js';
 import { hasMcp, mcpLoopbackBinds, mcpPublications, mcpReadPort, mcpUrl, type McpConfiguration } from './mcp-config.js';
+import { mcpAuthorizationMetadata, mcpAuthorizePath, mcpIdentityHeader, mcpProtectedResource,
+  mcpTokenPath } from './mcp-auth-contract.js';
 import { builtInProviderId, builtInProviderRoot, hasGeoJson, hasProtocolMetadata, managedProviderRuns, needsMetadataService, pinnedImage,
   postgisConnectionsForProvider, postgisSecretName, postgisSource,
   providerBasePath, providerProtocols, providerRoot, providerRouteOwner, providerRoutes, providerServiceName as serviceName, publicationEntries, publicationRoot, publicationsForProvider,
@@ -213,6 +215,7 @@ http://:80 {
 				import gis_public_headers
 				header_up -Cookie
 				header_up -Authorization
+				header_up -${mcpIdentityHeader}
 				header_down Cache-Control no-store${featuresHtmlPolicy}
 			}`;
   const metadataRoutes = config.auth ? `
@@ -316,19 +319,33 @@ ${staticPage('home', '/', 'platform-landing.html')}`;
 	handle @mcp {
 		reverse_proxy mcp:3000 {
 			import gis_public_headers
-			header_up -Authorization
+			${config.auth ? '' : 'header_up -Authorization'}
 			header_up -Cookie
 		}
 	}
 ` : '';
+  const oauth = config.auth && mcpHost ? `
+	@mcpOAuth {
+		path ${mcpAuthorizationMetadata} ${mcpProtectedResource} ${mcpAuthorizePath} ${mcpTokenPath}${mcpHost}
+	}
+	handle @mcpOAuth {
+		reverse_proxy access:3000 {
+			import gis_public_headers
+		}
+	}
+	@mcpOAuthOtherHost path ${mcpAuthorizePath} ${mcpTokenPath}
+	handle @mcpOAuthOtherHost {
+		respond 404
+	}
+` : '';
   const managed = config.providers && managedGatewayRoutes(config, collectionRoute, featuresHtmlPolicy);
-  const routes = managed ? `${mcp}${home}${accounts}${instancePage}\n${managed.routes}
+  const routes = managed ? `${mcp}${oauth}${home}${accounts}${instancePage}\n${managed.routes}
 	handle {
 		header Cache-Control no-store
 		respond 404
 	}
 ` : `
-${mcp}${home}${accounts}
+${mcp}${oauth}${home}${accounts}
 ${metadataRoutes}
 ${config.auth ? publicationRoutes(protectedIds, false) + publicationRoutes(publicIds, true) : ''}
 	@features {
@@ -367,7 +384,7 @@ ${config.auth ? publicationRoutes(protectedIds, false) + publicationRoutes(publi
     .map(({ url }) => `${new URL(url).pathname}/items/*`) : [];
   const mcpReadGateway = mcpPaths.length ? `
 http://:${mcpReadPort} {
-	@mcpPublicRead {
+	@mcpRead {
 		method GET
 		path ${mcpPaths.join(' ')}
 	}
@@ -375,7 +392,7 @@ http://:${mcpReadPort} {
 ${switchingGate}
 		request_header -Authorization
 		request_header -Cookie
-		handle @mcpPublicRead {
+		handle @mcpRead {
 			route {
 ${routes}
 			}
@@ -408,6 +425,7 @@ ${site} {${certificate}
 ${journal}
 	route {
 		header -Strict-Transport-Security
+		request_header -${mcpIdentityHeader}
 ${switchingGate}
 ${routes}
 	}
@@ -418,6 +436,7 @@ ${redirect}
 http://:2080 {
 	bind 127.0.0.1
 	route {
+		request_header -${mcpIdentityHeader}
 ${routes}
 	}
 ${errors}
@@ -516,6 +535,7 @@ function managedGatewayRoutes(config: FeaturesConfig,
 				import gis_public_headers
 				header_up -Cookie
 				header_up -Authorization
+				header_up -${mcpIdentityHeader}
 			}
 			request_header ${mapPath} Accept image/png
 			` : '';
@@ -560,6 +580,7 @@ function managedGatewayRoutes(config: FeaturesConfig,
 				}` : ''}
 				header_up -Cookie
 				header_up -Authorization
+				header_up -${mcpIdentityHeader}
 				header_down Cache-Control no-store${swagger ? '' : htmlPolicy}${postgis || mvt || maps || dggs ? `
 				@sourceFailure status 5xx
 				handle_response @sourceFailure {
@@ -791,6 +812,7 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
     await writeFile(join(revisionDirectory, 'vector-files.json'), JSON.stringify(fileHashes));
   }
   const landing = landingFor(config);
+  const mcpResource = mcpUrl(config);
   if (config.auth) {
     const { auth } = config;
     const secret = (await readFile(auth.secret_file, 'utf8')).trim();
@@ -805,6 +827,7 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
     await writeFile(join(revisionDirectory, 'access.json'), JSON.stringify({
       origin: new URL(config.publicUrl).origin, featuresRoot: new URL(config.publicUrl).pathname,
       production: auth.mode === 'production', smtp,
+      registrationEnabled: auth.registration_enabled, mcpResource: mcpResource ?? undefined,
       landing,
       publications: Object.fromEntries(publicationEntries(config).map(([id, { access }]) => [id, access])),
       publicationTitles: Object.fromEntries(publicationEntries(config).map(([id, { title }]) => [id, title])),
@@ -841,10 +864,11 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
   await writeFile(join(revisionDirectory, 'platform-landing.html'), landingPage(landing));
   const builtIn = landing.providers.find(({ url }) => url);
   if (builtIn) await writeFile(join(revisionDirectory, 'built-in-provider.html'), providerPage(builtIn));
-  if (mcpUrl(config)) {
+  if (mcpResource) {
     await writeFile(join(revisionDirectory, 'platform-landing-mcp.html'), landingPage(landing, null, true));
     const mcp: McpConfiguration = {
-      origin: new URL(config.publicUrl).origin, catalogVersion: 1, publications: mcpPublications(config),
+      origin: new URL(config.publicUrl).origin, catalogVersion: 2, publications: mcpPublications(config),
+      ...(config.auth && { oauthResource: mcpResource }),
     };
     await writeFile(join(revisionDirectory, 'mcp.json'), JSON.stringify(mcp));
   }

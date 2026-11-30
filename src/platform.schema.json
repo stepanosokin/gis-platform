@@ -92,6 +92,10 @@
           "uniqueItems": true,
           "items": { "type": "string", "maxLength": 254, "pattern": "^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$" }
         },
+        "registration_enabled": {
+          "description": "Разрешить самостоятельную регистрацию. По умолчанию true. Значение false сохраняет вход для существующих учётных записей.",
+          "type": "boolean"
+        },
         "cli": {
           "description": "Настройки локального административного API, через который CLI выполняет диагностику и управляет доступом.",
           "type": "object",

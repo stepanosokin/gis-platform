@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/server';
 import { getFeatureTool, mcpReadPort, type McpConfiguration } from './mcp-config.js';
+import { mcpIdentityHeader } from './mcp-auth-contract.js';
 
 // Node 24 preserves the source of JSON primitives. Keep exact numeric tokens on the MCP wire.
 const exactJson = JSON as unknown as {
@@ -34,9 +35,9 @@ async function featureText(response: Response, publicUrl: URL) {
   return Buffer.concat(chunks, bytes).toString('utf8');
 }
 
-export function registerFeaturesTool(server: McpServer, publications: McpConfiguration['publications']) {
+export function registerFeaturesTool(server: McpServer, publications: McpConfiguration['publications'], confirmation?: string) {
   server.registerTool(getFeatureTool, {
-    description: 'Прочитать объект GeoJSON по ID в публичной публикации OGC API — Features.',
+    description: 'Прочитать объект GeoJSON по ID в доступной публикации OGC API — Features.',
     inputSchema: z.object({
       publication_id: z.string().min(1),
       feature_id: z.union([z.string().min(1).refine((id) => id !== '.' && id !== '..'),
@@ -53,9 +54,11 @@ export function registerFeaturesTool(server: McpServer, publications: McpConfigu
     const url = new URL(path, `http://caddy:${mcpReadPort}`);
     const timeout = AbortSignal.timeout(30_000);
     try {
-      const response = await fetch(url, { redirect: 'error', signal: AbortSignal.any([signal, timeout]) });
+      const response = await fetch(url, { redirect: 'error', signal: AbortSignal.any([signal, timeout]),
+        headers: publication.access !== 'public' && confirmation ? { [mcpIdentityHeader]: confirmation } : undefined });
       if (!response.ok) {
         await response.body?.cancel();
+        if (response.status === 401 || response.status === 403) throw new Error('Публикация не найдена');
         if (response.status === 404) throw new Error('Объект не найден');
         throw new Error(`Шлюз вернул HTTP ${response.status} при чтении объекта`);
       }
