@@ -8,11 +8,14 @@ export const mcpLoopbackBinds = ['127.0.0.1', '::1', '[::1]'];
 export const getFeatureTool = 'get_feature';
 export const queryFeaturesTool = 'query_features';
 export const getMapTool = 'get_map';
+export const describeTilesetTool = 'describe_tileset';
+export const getTileTool = 'get_tile';
 
-type ReadingTools = { featuresQuery: boolean; mapsRead: boolean };
+type ReadingTools = { featuresQuery: boolean; mapsRead: boolean; tilesRead: boolean };
 
 export function publicationTools(protocol: Publication['protocol'], tools: ReadingTools) {
   if (protocol === 'features') return [getFeatureTool, ...(tools.featuresQuery ? [queryFeaturesTool] : [])];
+  if (protocol === 'tiles' && tools.tilesRead) return [describeTilesetTool, getTileTool];
   return protocol === 'maps' && tools.mapsRead ? [getMapTool] : [];
 }
 
@@ -59,6 +62,7 @@ export interface McpConfiguration {
   oauthResource?: string;
   featuresLimits?: FeaturesConfig['featuresLimits'];
   mapsRead?: true;
+  tilesRead?: true;
   featureResources?: true;
 }
 

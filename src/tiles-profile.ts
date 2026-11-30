@@ -2,6 +2,7 @@ import { postgisSource, providerServiceName, type FeaturesConfig, type Publicati
 
 export const tilesRelation = 'http://www.opengis.net/def/rel/ogc/1.0/tilesets-vector';
 export const matrixSet = 'WebMercatorQuad';
+export const maxTileMatrix = 24;
 export const vectorTileType = 'application/vnd.mapbox-vector-tile';
 export const tilesPlugin = 'gis_tiles.MartinTilesProvider';
 
@@ -17,7 +18,7 @@ export function tilesSource(config: FeaturesConfig, publication: Publication, id
   return {
     type: 'tile', name: tilesPlugin,
     data: `http://${providerServiceName(config, rendererId)}:${port}${base}/${id}/{z}/{x}/{y}`,
-    options: { schemes: [matrixSet], zoom: { min: 0, max: 24 }, fields: [source.id_field, ...publication.mvt_properties ?? []] },
+    options: { schemes: [matrixSet], zoom: { min: 0, max: maxTileMatrix }, fields: [source.id_field, ...publication.mvt_properties ?? []] },
     format: { name: 'mvt', mimetype: vectorTileType },
   };
 }

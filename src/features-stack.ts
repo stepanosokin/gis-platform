@@ -384,6 +384,11 @@ ${config.auth ? publicationRoutes(protectedIds, false) + publicationRoutes(publi
     .flatMap(({ url, protocol }) => {
       const collection = new URL(url).pathname;
       if (protocol === 'maps') return [collection, `${collection}/map`];
+      if (protocol === 'tiles') {
+        const root = collection.slice(0, collection.lastIndexOf('/collections/'));
+        return [`${collection}/tiles/${matrixSet}`, `${collection}/tiles/${matrixSet}/*`,
+          `${root}/TileMatrixSets/${matrixSet}`, `${root}/tileMatrixSets/${matrixSet}`];
+      }
       if (protocol !== 'features') return [];
       const items = `${collection}/items`;
       return config.featuresLimits ? [items, `${items}/*`] : [`${items}/*`];
@@ -889,6 +894,7 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
       featuresLimits: config.featuresLimits,
       mapsRead: true,
       featureResources: true,
+      tilesRead: true,
       ...(config.auth && { oauthResource: mcpResource }),
     };
     await writeFile(join(revisionDirectory, 'mcp.json'), JSON.stringify(mcp));

@@ -15,6 +15,8 @@ import { renderVectorTiles } from './mvt-browser.mjs';
 import { executeQgis } from './qgis-client.mjs';
 import { assertRasterPixels, rasterColors } from './maps-fixtures.mjs';
 import { solidPng } from './raster-tile-fixtures.mjs';
+import { connectMcp, connectModernMcp } from './mcp-client.mjs';
+import { startMcpAuthorization } from '../dist/mcp-oauth-client.js';
 
 const filename = process.env.GIS_TEST_CONFIG;
 const gateway = process.env.GIS_TEST_PUBLIC_URL;
@@ -180,6 +182,35 @@ test('OGC Tiles describes a WebMercatorQuad tileset and links to the vector tile
   assert.equal(tileJson.scheme, 'xyz');
   assert.deepEqual(tileJson.tiles, [gateway + tileset + '/{z}/{y}/{x}?f=mvt']);
   assert.deepEqual(tileJson.vector_layers, [{ id: 'observations', fields: { id: '' } }]);
+  const clients = [await connectMcp(gateway), connectModernMcp(gateway)];
+  const call = (client, name, args = {}) => client('tools/call', {
+    name, arguments: { publication_id: 'observations', ...args },
+  });
+  const matrixArgs = { tile_matrix_set_id: matrixSet };
+  const tileArgs = { ...matrixArgs, tile_matrix: '2', tile_row: 1, tile_col: 2 };
+  for (const client of clients) {
+    const publication = (await call(client, 'describe_publication')).structuredContent;
+    assert.deepEqual(publication.protocol_metadata.tile_matrix_sets, [matrixSet]);
+    assert.deepEqual(publication.tools, ['describe_tileset', 'get_tile']);
+    const described = (await call(client, 'describe_tileset', matrixArgs)).structuredContent;
+    assert.equal(described.crs, description.crs);
+    assert.equal(described.definition_url, definition.href);
+    assert.equal(described.tile_template, tileLink.href);
+    assert.deepEqual(described.formats, [vectorMediaType]);
+    assert.deepEqual(described.tilejson, tileJson);
+    assert.deepEqual(described.matrices[0], { id: '0', width: 1, height: 1, tile_width: 256, tile_height: 256 });
+    assert.deepEqual(described.matrices.at(-1), { id: '24', width: 16777216, height: 16777216, tile_width: 256, tile_height: 256 });
+    assert.equal(described.matrices.length, 25);
+    const found = (await call(client, 'get_tile', tileArgs)).structuredContent;
+    assert.deepEqual(found, { url: tileUrl, media_type: vectorMediaType, empty: false });
+    const empty = (await call(client, 'get_tile', { ...tileArgs, tile_row: 0, tile_col: 0 })).structuredContent;
+    assert.deepEqual(empty, { url: gateway + tileset + '/2/0/0?f=mvt', media_type: vectorMediaType, empty: true });
+    for (const value of [{ tile_matrix_set_id: 'WorldCRS84Quad' }, { tile_matrix: '25' }, { tile_row: 4 }, { tile_col: -1 }]) {
+      const failure = await call(client, 'get_tile', { ...tileArgs, ...value });
+      assert.equal(failure.isError, true);
+      assert.ok(failure.content[0].text.includes(Object.keys(value)[0]));
+    }
+  }
   await request(tileset + '/2/0/0?f=mvt', 204);
   await request(tileset + '/2/4/2?f=mvt', 404);
   await request(tileset + '/25/1/2?f=mvt', 404);
@@ -204,6 +235,11 @@ test('OGC Tiles describes a WebMercatorQuad tileset and links to the vector tile
   await request('/mvt/observations/2/2/1', 404);
   stopDatabase();
   await request(tileUrl, 503);
+  for (const client of clients) {
+    const failure = await call(client, 'get_tile', tileArgs);
+    assert.equal(failure.isError, true);
+    assert.match(failure.content[0].text, /503|ServiceUnavailable/);
+  }
   await request(tileJsonLink.href);
   await request('/tiles/openapi?f=json');
 });
@@ -286,6 +322,25 @@ test('Tiles catalogs, OpenAPI, descriptions and data follow current access grant
   const bearer = { Authorization: `Bearer ${secret}` };
   await expectVisible(['observations', registeredId, privateId], bearer);
   await expectAccess(privateId, 200, bearer);
+  const oauth = await startMcpAuthorization(gateway + '/mcp', 'http://127.0.0.1:8765/callback');
+  const consent = new URL(oauth.authorizationUrl);
+  consent.searchParams.set('decision', 'allow');
+  const approved = await fetch(new URL(consent.pathname, gateway), {
+    method: 'POST', body: consent.searchParams, redirect: 'manual',
+    headers: { Cookie: cookie, Origin: gateway, Connection: 'close' },
+  });
+  assert.equal(approved.status, 303);
+  const { access_token } = await oauth.exchange(approved.headers.get('location'));
+  const authorization = { Authorization: `Bearer ${access_token}` };
+  const clients = [await connectMcp(gateway, authorization), connectModernMcp(gateway, authorization)];
+  const tile = (client, publication_id) => client('tools/call', { name: 'get_tile',
+    arguments: { publication_id, tile_matrix_set_id: matrixSet, tile_matrix: '2', tile_row: 1, tile_col: 2 } });
+  for (const client of clients) {
+    const description = await client('tools/call', { name: 'describe_tileset',
+      arguments: { publication_id: privateId, tile_matrix_set_id: matrixSet } });
+    assert.equal(description.structuredContent.tilejson.vector_layers[0].id, privateId);
+    assert.equal((await tile(client, privateId)).structuredContent.url, gateway + pathsFor(privateId).at(-1));
+  }
   const crossOrigin = await request(pathsFor(privateId).at(-1), 200, { ...bearer, Origin: origin });
   assert.equal(crossOrigin.headers.get('access-control-allow-origin'), origin);
   await crossOrigin.arrayBuffer();
@@ -300,6 +355,12 @@ test('Tiles catalogs, OpenAPI, descriptions and data follow current access grant
   await expectVisible(['observations', registeredId], bearer);
   await expectAccess(privateId, 403, bearer);
   await expectAccess(registeredId, 200, bearer);
+  for (const client of clients) {
+    const denied = await tile(client, privateId);
+    assert.equal(denied.isError, true);
+    assert.deepEqual(denied.content, (await tile(client, 'unknown')).content);
+    assert.equal((await tile(client, registeredId)).structuredContent.empty, false);
+  }
 });
 
 test('CLI preserves a legacy Features provider at /tiles and rejects mixed protocols at that root', async () => {
