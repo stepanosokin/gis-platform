@@ -7,9 +7,13 @@ export const mcpReadPort = 2081;
 export const mcpLoopbackBinds = ['127.0.0.1', '::1', '[::1]'];
 export const getFeatureTool = 'get_feature';
 export const queryFeaturesTool = 'query_features';
+export const getMapTool = 'get_map';
 
-export function publicationTools(protocol: Publication['protocol'], featuresQuery: boolean) {
-  return protocol === 'features' ? [getFeatureTool, ...(featuresQuery ? [queryFeaturesTool] : [])] : [];
+type ReadingTools = { featuresQuery: boolean; mapsRead: boolean };
+
+export function publicationTools(protocol: Publication['protocol'], tools: ReadingTools) {
+  if (protocol === 'features') return [getFeatureTool, ...(tools.featuresQuery ? [queryFeaturesTool] : [])];
+  return protocol === 'maps' && tools.mapsRead ? [getMapTool] : [];
 }
 
 export function mcpUrl(config: FeaturesConfig): string | null {
@@ -54,6 +58,7 @@ export interface McpConfiguration {
   publications: ReturnType<typeof mcpPublications>;
   oauthResource?: string;
   featuresLimits?: FeaturesConfig['featuresLimits'];
+  mapsRead?: true;
 }
 
 export async function hasMcp(directory: string) {

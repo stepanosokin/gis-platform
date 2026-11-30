@@ -4,9 +4,12 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { crc32 } from 'node:zlib';
+import { startMcpAuthorization } from '../dist/mcp-oauth-client.js';
 import { auth, register, signIn } from './access-client.mjs';
 import { measureGateway } from './acceptance-probe.mjs';
 import { assertRasterPixels, rasterColors } from './maps-fixtures.mjs';
+import { connectMcp, connectModernMcp } from './mcp-client.mjs';
 
 const filename = process.env.GIS_TEST_CONFIG;
 const origin = process.env.GIS_TEST_PUBLIC_URL;
@@ -39,6 +42,13 @@ function cli(...args) {
   const child = spawnSync(process.execPath, ['dist/cli.js', ...args, '--json'], { encoding: 'utf8' });
   assert.ifError(child.error);
   return { status: child.status, result: JSON.parse(child.stdout) };
+}
+
+function docker(...args) {
+  const result = spawnSync('docker', args, { encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
 }
 
 function apply(config) {
@@ -91,11 +101,39 @@ test('public raster is advertised and renders the requested area and pixel dimen
   }
 });
 
+test('MCP returns a default PNG map, actual bounds and a public URL on both versions', async () => {
+  apply(yaml());
+  const url = `${origin}${mapPath}?f=png&bbox=-180%2C-90%2C180%2C90&width=500&height=300`;
+  const expected = { url, media_type: 'image/png', bbox: [-180, -90, 180, 90],
+    crs: 'http://www.opengis.net/def/crs/OGC/1.3/CRS84' };
+  const original = Buffer.from(await (await fetch(url)).arrayBuffer());
+  for (const call of [await connectMcp(origin), connectModernMcp(origin)]) {
+    const catalog = await call('tools/call', { name: 'list_publications', arguments: { operation: 'get_map' } });
+    assert.deepEqual(catalog.structuredContent.publications.map(({ id }) => id), ['control']);
+    const describe = await call('tools/call', { name: 'describe_publication', arguments: { publication_id: 'control' } });
+    assert.deepEqual(describe.structuredContent.tools, ['get_map']);
+    const result = await call('tools/call', { name: 'get_map', arguments: { publication_id: 'control' } });
+    assert.deepEqual(result.structuredContent, expected);
+    const image = result.content.find(({ type }) => type === 'image');
+    assert.equal(image?.mimeType, expected.media_type);
+    assert.deepEqual(Buffer.from(image.data, 'base64'), original);
+  }
+});
+
 test('map dimensions are bounded and invalid parameters return JSON errors', async () => {
   apply(yaml());
+  const api = await (await get('/maps/openapi', { f: 'json' })).json();
+  const parameters = api.paths['/collections/control/map'].get.parameters;
+  for (const name of ['width', 'height']) {
+    const parameter = parameters.find((entry) => entry.name === name);
+    assert.equal(parameter.schema.minimum, 1);
+    assert.equal(parameter.schema.maximum, 4096);
+    assert.match(parameter.description, /8847360/);
+  }
   for (const [query, name] of [
     [{ width: '0' }, 'width'],
-    [{ height: '2049' }, 'height'],
+    [{ height: '4097' }, 'height'],
+    [{ width: '4096', height: '2161' }, 'width'],
     [{ height: '-1' }, 'height'],
     [{ width: '1.5' }, 'width'],
     [[['width', '256'], ['width', '257']], 'width'],
@@ -113,7 +151,7 @@ test('map dimensions are bounded and invalid parameters return JSON errors', asy
     assert.equal(error.code, 'InvalidParameterValue');
     assert.ok(error.description.startsWith(name + ' '), JSON.stringify(error));
   }
-  for (const [width, height] of [[1, 1], [2048, 2048]]) {
+  for (const [width, height] of [[1, 1], [4096, 2160], [2160, 4096]]) {
     const response = await get(mapPath, { bbox: '10,20,14,24', width, height });
     const png = Buffer.from(await response.arrayBuffer());
     assert.equal(png.readUInt32BE(16), width);
@@ -126,6 +164,98 @@ test('map dimensions are bounded and invalid parameters return JSON errors', asy
     { Accept: 'application/json' });
   assert.equal(pngOnly.headers.get('content-type'), 'image/png');
   await pngOnly.arrayBuffer();
+});
+
+test('MCP validates 4K dimensions and CRS84 bounds and keeps both orientations', async () => {
+  apply(yaml());
+  const bbox = [10, 20, 14, 24];
+  for (const call of [await connectMcp(origin), connectModernMcp(origin)]) {
+    const map = (args) => call('tools/call', { name: 'get_map', arguments: { publication_id: 'control', ...args } });
+    for (const [width, height] of [[4096, 2160], [2160, 4096]]) {
+      const result = await map({ width, height, bbox });
+      const url = new URL(result.structuredContent.url);
+      assert.equal(url.pathname, mapPath);
+      assert.equal(url.searchParams.get('width'), String(width));
+      assert.equal(url.searchParams.get('height'), String(height));
+      assert.deepEqual(result.structuredContent.bbox, bbox);
+      const original = Buffer.from(await (await fetch(url)).arrayBuffer());
+      assert.equal(original.readUInt32BE(16), width);
+      assert.equal(original.readUInt32BE(20), height);
+    }
+    for (const args of [{ width: 4097 }, { width: 4096, height: 2161 }, { bbox: [10, 20, 10, 24] }]) {
+      assert.equal((await map(args)).isError, true);
+    }
+  }
+});
+
+function sizedPng(png, size) {
+  // Insert a valid ancillary padding chunk just before IEND.
+  const tag = Buffer.from('giSp');
+  const length = size - png.length - 12;
+  assert.ok(length >= 0);
+  const chunk = Buffer.alloc(12 + length);
+  chunk.writeUInt32BE(length);
+  tag.copy(chunk, 4);
+  chunk.writeUInt32BE(crc32(chunk.subarray(4, -4)), chunk.length - 4);
+  return Buffer.concat([png.subarray(0, -12), chunk, png.subarray(-12)]);
+}
+
+test('MCP embeds exactly 2 MiB of PNG and links to the larger original', async (t) => {
+  apply(yaml());
+  const bbox = [10, 20, 14, 24];
+  const png = Buffer.from(await (await get(mapPath, { bbox: bbox.join(','), width: 32, height: 24 })).arrayBuffer());
+  const widerPng = Buffer.from(await (await get(mapPath, { bbox: bbox.join(','), width: 33, height: 24 })).arrayBuffer());
+  const boundary = 2 * 1024 * 1024;
+  const fixture = process.env.COMPOSE_PROJECT_NAME + '-maps-boundary';
+  // Use a controlled upstream only for the exact byte counts. Caddy and MCP still handle each request.
+  const exact = sizedPng(png, boundary);
+  const above = sizedPng(widerPng, boundary + 1);
+  writeFileSync(join(dirname(filename), 'map-exact.png'), exact);
+  writeFileSync(join(dirname(filename), 'map-above.png'), above);
+  const project = process.env.COMPOSE_PROJECT_NAME;
+  const provider = docker('compose', '-p', project, 'ps', '-q', 'provider-maps');
+  const network = Object.keys(JSON.parse(docker('inspect', provider))[0].NetworkSettings.Networks)[0];
+  docker('stop', provider);
+  t.after(() => {
+    try {
+      if (docker('ps', '-aq', '--filter', `name=^${fixture}$`)) docker('rm', '-f', fixture);
+    } finally {
+      docker('start', provider);
+    }
+  });
+  docker('run', '-d', '--name', fixture, '--network', network, '--network-alias', 'provider-maps',
+    '--label', `com.docker.compose.project=${project}`, '--label', 'com.docker.compose.service=maps-boundary',
+    '--mount', `type=bind,src=${join(dirname(filename), 'map-exact.png')},dst=/results/map-exact.png,readonly`,
+    '--mount', `type=bind,src=${join(dirname(filename), 'map-above.png')},dst=/results/map-above.png,readonly`,
+    '--mount', `type=bind,src=${join(process.cwd(), 'tests/maps-provider-fixture.py')},dst=/fixture.py,readonly`,
+    '--entrypoint', '/venv/bin/python', image, '/fixture.py');
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const ready = await fetch(origin + '/maps/collections/control?f=json', { headers: { Connection: 'close' } });
+    const status = ready.status;
+    await ready.body?.cancel();
+    if (status === 200) break;
+    assert.ok(attempt < 39, 'Maps boundary fixture did not become available through Caddy');
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  for (const call of [await connectMcp(origin), connectModernMcp(origin)]) {
+    const map = (width) => call('tools/call', { name: 'get_map',
+      arguments: { publication_id: 'control', width, height: 24, bbox } });
+    const exactResult = await map(32);
+    const reported = exactResult.structuredContent;
+    assert.equal(reported.media_type, 'image/png');
+    assert.deepEqual(reported.bbox, [10.5, 20.5, 13.5, 23.5]);
+    assert.equal(reported.crs, 'http://www.opengis.net/def/crs/OGC/1.3/CRS84');
+    const inline = exactResult.content.find(({ type }) => type === 'image');
+    assert.ok(Buffer.from(inline.data, 'base64').equals(exact), 'Inline PNG must match the original exactly');
+    const large = await map(33);
+    assert.equal(large.content.some(({ type }) => type === 'image'), false);
+    const original = await fetch(large.structuredContent.url);
+    assert.equal(original.status, 200);
+    assert.equal(original.headers.get('content-type'), 'image/png');
+    assert.ok(Buffer.from(await original.arrayBuffer()).equals(above), 'The link must return the unmodified original');
+    assert.equal((await map(34)).isError, true, 'A truncated image must fail');
+    assert.equal((await map(35)).isError, true, 'The PNG dimensions must match the requested view');
+  }
 });
 
 test('maps and features share the gateway while catalog and map access follow each publication', async () => {
@@ -210,9 +340,34 @@ auth:
   const actual = await get(privatePath + '/map', query, 200, bearer);
   assert.equal(actual.headers.get('content-type'), 'image/png');
   await actual.arrayBuffer();
+  const flow = await startMcpAuthorization(origin + '/mcp', 'http://127.0.0.1:8765/callback');
+  const consent = new URL(flow.authorizationUrl);
+  consent.searchParams.set('decision', 'allow');
+  const authorization = await fetch(origin + consent.pathname, { method: 'POST', body: consent.searchParams,
+    headers: { Cookie: cookie, Origin: origin, Connection: 'close' }, redirect: 'manual' });
+  assert.equal(authorization.status, 303);
+  const OAuth = await flow.exchange(authorization.headers.get('Location'));
+  const mcpHeaders = { Authorization: `Bearer ${OAuth.access_token}` };
+  const clients = [await connectMcp(origin, mcpHeaders), connectModernMcp(origin, mcpHeaders)];
+  const map = (call, publication_id) => call('tools/call', { name: 'get_map',
+    arguments: { publication_id, bbox: query.bbox.split(',').map(Number), width: query.width, height: query.height } });
+  for (const call of clients) {
+    const privateMap = await map(call, 'private-map');
+    assert.equal(privateMap.structuredContent.media_type, 'image/png');
+    const url = new URL(privateMap.structuredContent.url);
+    assert.equal(url.pathname, privatePath + '/map');
+    assert.deepEqual([...url.searchParams.keys()].sort(), ['bbox', 'f', 'height', 'width']);
+    await get(url.pathname, url.searchParams, 401);
+    await (await get(url.pathname, url.searchParams, 200, bearer)).arrayBuffer();
+  }
   const revoke = cli('access', 'revoke', 'private-map', '--email', email);
   assert.equal(revoke.status, 0, JSON.stringify(revoke.result));
   await get(privatePath + '/map', query, 403, bearer);
+  for (const call of clients) {
+    const denied = await map(call, 'private-map');
+    assert.equal(denied.isError, true);
+    assert.deepEqual(denied, await map(call, 'unknown-map'));
+  }
   measureGateway('maps-features', [
     { path: '/pygeoapi/features/collections/places/items?f=json', features: 3 },
     { path: `${mapPath}?bbox=10,20,14,24&width=500&height=300`, png: [500, 300] },

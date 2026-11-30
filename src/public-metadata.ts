@@ -9,7 +9,7 @@ app.use((_req, res, next) => {
   next();
 });
 const metadata = await readManagedMetadata();
-app.get('/internal/validate-map', validateMapRequest);
+app.get(['/internal/validate-map', '/internal/validate-map/4k'], validateMapRequest);
 const modes = Object.fromEntries(Object.values(metadata).flatMap(({ collections }) =>
   collections.map(({ id }) => [id, 'public' as const])));
 mountFeaturesMetadata(app, modes, '', async () => null, metadata);

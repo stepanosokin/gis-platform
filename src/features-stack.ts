@@ -380,9 +380,12 @@ ${config.auth ? publicationRoutes(protectedIds, false) + publicationRoutes(publi
 		header @switching Cache-Control no-store
 		header @switching Content-Type application/json
 		respond @switching \`{"code":"ServiceUnavailable"}\` 503`;
-  const mcpPaths = mcp ? mcpPublications(config).filter(({ protocol }) => protocol === 'features')
-    .flatMap(({ url }) => {
-      const items = `${new URL(url).pathname}/items`;
+  const mcpPaths = mcp ? mcpPublications(config)
+    .flatMap(({ url, protocol }) => {
+      const collection = new URL(url).pathname;
+      if (protocol === 'maps') return [collection, `${collection}/map`];
+      if (protocol !== 'features') return [];
+      const items = `${collection}/items`;
       return config.featuresLimits ? [items, `${items}/*`] : [`${items}/*`];
     }) : [];
   const mcpPostPaths = mcp && config.featuresLimits ? publications
@@ -545,7 +548,7 @@ function managedGatewayRoutes(config: FeaturesConfig,
       const maps = protocol === 'maps';
       const mapPath = `${root}/collections/*/map`;
       const mapRequest = maps ? `forward_auth ${mapPath} metadata:3000 {
-				uri /internal/validate-map
+				uri /internal/validate-map/4k
 				import gis_public_headers
 				header_up -Cookie
 				header_up -Authorization
@@ -884,6 +887,7 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
     const mcp: McpConfiguration = {
       origin: new URL(config.publicUrl).origin, catalogVersion: 2, publications: mcpPublications(config),
       featuresLimits: config.featuresLimits,
+      mapsRead: true,
       ...(config.auth && { oauthResource: mcpResource }),
     };
     await writeFile(join(revisionDirectory, 'mcp.json'), JSON.stringify(mcp));
@@ -1318,7 +1322,7 @@ async function prepareManagedFeatures(config: FeaturesConfig, directory: string,
           { name: 'bbox', in: 'query', description: mapBboxDescription, style: 'form', explode: false,
             schema: { type: 'array', items: { type: 'number' }, minItems: 4, maxItems: 4 } },
           ...(['width', 'height'] as const).map((name) => ({
-            name, in: 'query', description: `Response image ${name} in pixels.`,
+            name, in: 'query', description: `Response image ${name} in pixels. Width times height must not exceed ${mapSize.maximumArea} pixels.`,
             schema: { type: 'integer', minimum: mapSize.minimum, maximum: mapSize.maximum, default: mapSize[name] },
           })),
           { name: 'f', in: 'query', schema: { type: 'string', enum: ['png'], default: 'png' } },
