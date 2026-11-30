@@ -9,6 +9,7 @@ import { registerCatalogTools } from './mcp-catalog.js';
 import { registerFeatureResources, registerFeaturesTool, registerQueryFeaturesTool } from './mcp-features.js';
 import { registerMapTool } from './mcp-maps.js';
 import { registerTilesTools } from './mcp-tiles.js';
+import { registerMartinTools } from './mcp-martin.js';
 import { mcpBearerToken, mcpIdentityPath, mcpProtectedResource, mcpReadScope } from './mcp-auth-contract.js';
 
 const settings = JSON.parse(await readFile('/etc/gis/mcp.json', 'utf8')) as
@@ -26,6 +27,7 @@ const resource = settings.catalogVersion === 2 && settings.oauthResource ? new U
 const featuresLimits = settings.catalogVersion === 2 ? settings.featuresLimits : undefined;
 const mapsRead = settings.catalogVersion === 2 && settings.mapsRead === true;
 const tilesRead = settings.catalogVersion === 2 && settings.tilesRead === true;
+const mvtRead = settings.catalogVersion === 2 && settings.mvtRead === true;
 const featureResourceAuthority = settings.catalogVersion === 2 && settings.featureResources ? new URL(origin).host : undefined;
 const resourceMetadataUrl = new URL(mcpProtectedResource, origin).href;
 const publicPublications = publications.filter(({ access }) => access === 'public');
@@ -48,7 +50,7 @@ const handler = createMcpHandler(({ era, authInfo }) => {
   const features = visible.filter(({ protocol }) => protocol === 'features');
   const proof = authInfo?.extra?.confirmation;
   const confirmation = typeof proof === 'string' ? proof : undefined;
-  registerCatalogTools(server, visible, { featuresQuery: Boolean(featuresLimits), mapsRead, tilesRead });
+  registerCatalogTools(server, visible, { featuresQuery: Boolean(featuresLimits), mapsRead, tilesRead, mvtRead });
   if (featureResourceAuthority) registerFeatureResources(server, features, featureResourceAuthority, confirmation);
   if (features.length) {
     registerFeaturesTool(server, features, confirmation, featureResourceAuthority);
@@ -58,6 +60,8 @@ const handler = createMcpHandler(({ era, authInfo }) => {
   if (mapsRead && maps.length) registerMapTool(server, maps, confirmation);
   const tiles = visible.filter(({ protocol }) => protocol === 'tiles');
   if (tilesRead && tiles.length) registerTilesTools(server, tiles, confirmation);
+  const mvt = visible.filter(({ protocol }) => protocol === 'mvt');
+  if (mvtRead && mvt.length) registerMartinTools(server, mvt, confirmation);
   return server;
 });
 

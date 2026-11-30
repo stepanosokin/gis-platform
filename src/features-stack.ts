@@ -14,7 +14,7 @@ import { promisify } from 'node:util';
 import { landingFor, landingPage, landingPolicy, providerPage } from './platform-landing.js';
 import { parse, stringify } from 'yaml';
 import { mapBboxDescription, mapRelation, mapSize } from './maps-profile.js';
-import { checkTileJson, martinConfig, martinService, runMartin, tileArchivePath } from './martin-profile.js';
+import { checkTileJson, martinConfig, martinService, runMartin, tileArchivePath, xyzTileRoute } from './martin-profile.js';
 import { matrixSet, tilesRoutes, tilesRelation, tilesSource, vectorTileType } from './tiles-profile.js';
 import { mapLibreAssetRoute } from './maplibre-style.js';
 import { featuresConformance, protocolConformance } from './protocol-conformance.js';
@@ -173,7 +173,7 @@ http://:80 {
   const publicIds = publications.filter(([, publication]) => publication.access === 'public').map(([id]) => id);
   const ogcRoutes = { maps: 'map', features: 'schema|queryables|items(/.+)?', tiles: tilesRoutes, dggs: dggsRoutes };
   const collectionRoute = (ids: string[], protocol?: Publication['protocol']) =>
-    protocol === 'mvt' ? `(${ids.join('|')})(/[0-9]{1,2}/[0-9]{1,10}/[0-9]{1,10})?` :
+    protocol === 'mvt' ? `(${ids.join('|')})(${xyzTileRoute})?` :
     `collections/(${ids.join('|')})(/(${protocol ? ogcRoutes[protocol] : Object.values(ogcRoutes).join('|')}))?`;
   const ogcIds = publications.filter(([, publication]) => publication.protocol !== 'mvt').map(([id]) => id);
   const byProtocol = providerRoutes(config);
@@ -380,9 +380,12 @@ ${config.auth ? publicationRoutes(protectedIds, false) + publicationRoutes(publi
 		header @switching Cache-Control no-store
 		header @switching Content-Type application/json
 		respond @switching \`{"code":"ServiceUnavailable"}\` 503`;
-  const mcpPaths = mcp ? mcpPublications(config)
+  const mcpEntries = mcp ? mcpPublications(config) : [];
+  const mcpMartinPaths = mcpEntries.filter(({ protocol }) => protocol === 'mvt').map(({ url }) => new URL(url).pathname);
+  const mcpPaths = mcpEntries
     .flatMap(({ url, protocol }) => {
       const collection = new URL(url).pathname;
+      if (protocol === 'mvt') return [collection];
       if (protocol === 'maps') return [collection, `${collection}/map`];
       if (protocol === 'tiles') {
         const root = collection.slice(0, collection.lastIndexOf('/collections/'));
@@ -392,7 +395,7 @@ ${config.auth ? publicationRoutes(protectedIds, false) + publicationRoutes(publi
       if (protocol !== 'features') return [];
       const items = `${collection}/items`;
       return config.featuresLimits ? [items, `${items}/*`] : [`${items}/*`];
-    }) : [];
+    });
   const mcpPostPaths = mcp && config.featuresLimits ? publications
     .filter(([, publication]) => publication.protocol === 'features' && postgisSource(config, publication.source))
     .map(([id, publication]) => `${new URL(publicationUrl(config, id, publication)).pathname}/items`) : [];
@@ -402,6 +405,10 @@ http://:${mcpReadPort} {
 		method GET
 		path ${mcpPaths.join(' ')}
 	}
+${mcpMartinPaths.length ? `	@mcpMartinTile {
+		method GET
+		path_regexp ^(?:${mcpMartinPaths.join('|')})${xyzTileRoute}$
+	}` : ''}
 ${mcpPostPaths.length ? `	@mcpQueryPost {
 		method POST
 		header Content-Type application/json
@@ -412,6 +419,7 @@ ${switchingGate}
 		request_header -Authorization
 		request_header -Cookie
 		vars @mcpRead gis_mcp_read_allowed true
+		${mcpMartinPaths.length ? 'vars @mcpMartinTile gis_mcp_read_allowed true' : ''}
 		${mcpPostPaths.length ? 'vars @mcpQueryPost gis_mcp_read_allowed true' : ''}
 		@mcpReadAllowed vars gis_mcp_read_allowed true
 		handle @mcpReadAllowed {
@@ -895,6 +903,7 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
       mapsRead: true,
       featureResources: true,
       tilesRead: true,
+      mvtRead: true,
       ...(config.auth && { oauthResource: mcpResource }),
     };
     await writeFile(join(revisionDirectory, 'mcp.json'), JSON.stringify(mcp));

@@ -10,12 +10,15 @@ export const queryFeaturesTool = 'query_features';
 export const getMapTool = 'get_map';
 export const describeTilesetTool = 'describe_tileset';
 export const getTileTool = 'get_tile';
+export const getTileJsonTool = 'get_tilejson';
+export const getXyzTileTool = 'get_xyz_tile';
 
-type ReadingTools = { featuresQuery: boolean; mapsRead: boolean; tilesRead: boolean };
+type ReadingTools = { featuresQuery: boolean; mapsRead: boolean; tilesRead: boolean; mvtRead: boolean };
 
 export function publicationTools(protocol: Publication['protocol'], tools: ReadingTools) {
   if (protocol === 'features') return [getFeatureTool, ...(tools.featuresQuery ? [queryFeaturesTool] : [])];
   if (protocol === 'tiles' && tools.tilesRead) return [describeTilesetTool, getTileTool];
+  if (protocol === 'mvt' && tools.mvtRead) return [getTileJsonTool, getXyzTileTool];
   return protocol === 'maps' && tools.mapsRead ? [getMapTool] : [];
 }
 
@@ -38,7 +41,8 @@ function protocolMetadata(config: FeaturesConfig, publication: Publication, url:
     case 'tiles':
       return { tilesets_url: `${url}/tiles?f=json`, tile_matrix_sets: [matrixSet], media_type: vectorTileType };
     case 'mvt':
-      return { tilejson_url: url, ...(publication.maplibre && { style_url: `${url}/style.json` }) };
+      return { tilejson_url: url, ...(postgisSource(config, publication.source) && { media_type: vectorTileType }),
+        ...(publication.maplibre && { style_url: `${url}/style.json` }) };
     case 'dggs':
       return { systems_url: `${url}/dggs`, systems: [{
         id: 'h3', url: `${url}/dggs/h3`, resolution: config.dggsSources?.[publication.source]?.resolution,
@@ -63,6 +67,7 @@ export interface McpConfiguration {
   featuresLimits?: FeaturesConfig['featuresLimits'];
   mapsRead?: true;
   tilesRead?: true;
+  mvtRead?: true;
   featureResources?: true;
 }
 

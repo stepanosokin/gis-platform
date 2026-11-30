@@ -2,6 +2,10 @@ import { isIP } from 'node:net';
 import { pinnedImage, postgisSecretName, postgisSource, providerRoot, publicationsForProvider, tileArchive, type FeaturesConfig,
   type ManagedProvider, type PostgisConnection, type TileArchiveSource } from './config.js';
 
+export const maxXyzZoom = 99; // The gateway accepts up to two digits.
+export const maxXyzTileIndex = 0xffffffff; // Martin parses both tile indices as u32.
+export const xyzTileRoute = '/[0-9]{1,2}/[0-9]{1,10}/[0-9]{1,10}';
+
 export function tileArchivePath(id: string, source: TileArchiveSource) {
   return `/source/${id}/tiles.${source.type}`;
 }
