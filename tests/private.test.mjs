@@ -65,6 +65,94 @@ async function mcpConsent(cookie) {
   return flow.exchange(accepted.headers.get('Location'));
 }
 
+test('shared MCP Feature links use the recipient’s permissions on each request', async () => {
+  const publication = 'private-places';
+  const sender = 'mcp-link-sender@example.test';
+  const senderToken = (await mcpGrant(sender)).access_token;
+  cli(['access', 'grant', publication, '--email', sender]);
+  const recipient = 'mcp-link-recipient@example.test';
+  await register(recipient, password);
+  const cookie = await signIn(recipient, password);
+  const recipientToken = (await mcpConsent(cookie)).access_token;
+  const personal = (await createToken(cookie, 'Shared Feature')).secret;
+  cli(['access', 'grant', 'other-private', '--email', recipient]);
+  const recipientHeaders = bearer(recipientToken).headers;
+  const receivers = [await connectMcp(gateway, recipientHeaders), connectModernMcp(gateway, recipientHeaders)];
+  const senders = [await connectMcp(gateway, bearer(senderToken).headers), connectModernMcp(gateway, bearer(senderToken).headers)];
+  const [links, modernLinks] = await Promise.all(senders.map(async (mcp) => {
+    const result = await mcp('tools/call', featureCall(publication));
+    assert.equal(result.structuredContent.id, 'central');
+    const resource = result.content.find(({ type }) => type === 'resource_link');
+    assert.equal(resource?.mimeType, 'application/geo+json');
+    const delivery = JSON.parse(result.content.filter(({ type }) => type === 'text').at(-1).text);
+    assert.equal(delivery.gateway_url, `${gateway}${items}`);
+    const serialized = JSON.stringify({ resource, delivery });
+    for (const credential of [senderToken, recipientToken, personal, cookie]) assert.ok(!serialized.includes(credential));
+    return { uri: resource.uri, gatewayUrl: delivery.gateway_url };
+  }));
+  assert.deepEqual(modernLinks, links);
+  const { uri, gatewayUrl } = links;
+  assert.equal(uri, `gis-feature://${new URL(gateway).host}/publications/private-places/items/central`);
+  const viaSession = { headers: { Cookie: cookie } };
+  const viaPersonalToken = bearer(personal);
+  const read = (mcp, resourceUri) => mcp('resources/read', { uri: resourceUri });
+  const readError = async (mcp, resourceUri) => JSON.parse(await mcp('resources/read', { uri: resourceUri }, 'text')).error;
+  const assertHidden = async () => {
+    for (const mcp of receivers) {
+      const denied = await readError(mcp, uri);
+      const unknown = await readError(mcp, uri.replace('/private-places/', '/unknown-places/'));
+      assert.ok(denied);
+      assert.equal(denied.code, -32602);
+      assert.equal(denied.code, unknown.code);
+      assert.equal(denied.message, unknown.message);
+    }
+  };
+  assert.equal((await request(gatewayUrl, viaSession)).status, 403);
+  await assertHidden();
+  cli(['access', 'grant', publication, '--email', recipient]);
+  for (const credentials of [viaSession, viaPersonalToken]) {
+    const response = await request(gatewayUrl, credentials);
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).id, 'central');
+  }
+  const [legacy, modern] = await Promise.all(receivers.map((mcp) => read(mcp, uri)));
+  assert.deepEqual(modern.contents, legacy.contents);
+  assert.deepEqual(legacy.contents.map(({ uri, mimeType, text }) => [uri, mimeType, JSON.parse(text).id]),
+    [[uri, 'application/geo+json', 'central']]);
+  assert.equal(modern.ttlMs, 0);
+  assert.equal(modern.cacheScope, 'private');
+  assert.equal(legacy.ttlMs, undefined);
+  for (const name of [undefined, uri.replace('/central', '/wrong')]) {
+    const version = '2026-07-28';
+    const response = await mcpRequest(gateway, 'resources/read', {
+      id: 1, version,
+      params: { uri, _meta: { 'io.modelcontextprotocol/protocolVersion': version, 'io.modelcontextprotocol/clientCapabilities': {} } },
+      headers: { ...recipientHeaders, 'Mcp-Method': 'resources/read', ...(name && { 'Mcp-Name': name }) },
+    });
+    assert.equal(response.status, 400);
+    assert.equal(JSON.parse(await responseMessage(response)).error.code, -32020);
+  }
+  for (const mcp of receivers) {
+    const resources = await mcp('resources/list');
+    assert.deepEqual(resources.resources, []);
+    const rejected = [uri.replace(new URL(gateway).host, 'other.example.test'), `${uri}?token=other`,
+      uri.replace('/central', '/%ZZ'), uri.replace('/central', '/missing')];
+    for (const resourceUri of rejected) assert.ok(await readError(mcp, resourceUri));
+  }
+
+  cli(['access', 'revoke', publication, '--email', recipient]);
+  for (const credentials of [viaSession, viaPersonalToken]) {
+    assert.equal((await request(gatewayUrl, credentials)).status, 403);
+    assert.equal((await request('/pygeoapi/features/collections/other-private/items/central?f=json', credentials)).status, 200);
+  }
+  await assertHidden();
+  for (const mcp of receivers) {
+    const otherUri = uri.replace('/private-places/', '/other-private/');
+    assert.equal(JSON.parse((await read(mcp, otherUri)).contents[0].text).id, 'central');
+  }
+  assert.equal(JSON.parse((await read(senders[0], uri)).contents[0].text).id, 'central');
+});
+
 function refreshMcp(token, fields = {}) {
   return request('/api/auth/oauth/token', { method: 'POST', body: new URLSearchParams({
     client_id: 'gis-platform-local', resource: `${gateway}/mcp`, grant_type: 'refresh_token', refresh_token: token, ...fields,

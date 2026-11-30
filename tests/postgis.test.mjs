@@ -8,6 +8,7 @@ import { setTimeout } from 'node:timers/promises';
 import { stringify } from 'yaml';
 import { register, signIn } from './access-client.mjs';
 import { connectMcp, connectModernMcp } from './mcp-client.mjs';
+import { startMcpAuthorization } from '../dist/mcp-oauth-client.js';
 
 const filename = process.env.GIS_TEST_CONFIG;
 const gateway = process.env.GIS_TEST_PUBLIC_URL;
@@ -273,6 +274,39 @@ test('dynamic PostGIS publications through the gateway', async (t) => {
     assert.deepEqual(ids(await request(path, 200, { ...filter, headers: { ...filter.headers, ...registeredReader.headers } })), ['middle']);
     const api = await request('/pygeoapi/features/openapi?f=json', 200, registeredReader);
     assert.deepEqual(api.paths['/collections/registered/items'].post.security, [{ session: [] }, { bearer: [] }]);
+  });
+  await t.test('the same protected MCP Feature resource and direct link reflect a committed PostGIS update', async () => {
+    const flow = await startMcpAuthorization(`${gateway}/mcp`, 'http://127.0.0.1:8765/callback');
+    const consent = new URL(flow.authorizationUrl);
+    consent.searchParams.set('decision', 'allow');
+    const authorization = await fetch(consent.origin + consent.pathname, {
+      method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(10_000),
+      headers: { ...registeredReader.headers, Origin: gateway }, body: consent.searchParams,
+    });
+    assert.equal(authorization.status, 303);
+    const { access_token } = await flow.exchange(authorization.headers.get('Location'));
+    const headers = { Authorization: `Bearer ${access_token}` };
+    const clients = [await connectMcp(gateway, headers), connectModernMcp(gateway, headers)];
+    const feature = await clients[0]('tools/call', { name: 'get_feature',
+      arguments: { publication_id: 'registered', feature_id: 'middle' } });
+    const { uri } = feature.content.find(({ type }) => type === 'resource_link');
+    const { gateway_url: direct } = JSON.parse(feature.content.filter(({ type }) => type === 'text').at(-1).text);
+    assert.equal(direct, `${gateway}/pygeoapi/features/collections/registered/items/middle?f=json`);
+    const readLabel = async (expected) => {
+      const response = await request(direct.slice(gateway.length), 200, registeredReader);
+      assert.equal(response.properties.label, expected);
+      for (const mcp of clients) {
+        const { contents } = await mcp('resources/read', { uri });
+        assert.equal(JSON.parse(contents[0].text).properties.label, expected);
+      }
+    };
+    await readLabel('Other');
+    try {
+      sql("BEGIN; UPDATE gis.observations SET label = 'Updated after sharing' WHERE id = 'middle'; COMMIT;");
+      await readLabel('Updated after sharing');
+    } finally {
+      sql("UPDATE gis.observations SET label = 'Other' WHERE id = 'middle';");
+    }
   });
   await t.test('loss of read access is reported as unavailable and other publications can still read', async () => {
     sql('REVOKE SELECT ON gis."Published observations" FROM gis_reader;');

@@ -888,6 +888,7 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
       origin: new URL(config.publicUrl).origin, catalogVersion: 2, publications: mcpPublications(config),
       featuresLimits: config.featuresLimits,
       mapsRead: true,
+      featureResources: true,
       ...(config.auth && { oauthResource: mcpResource }),
     };
     await writeFile(join(revisionDirectory, 'mcp.json'), JSON.stringify(mcp));

@@ -418,6 +418,12 @@ mcp_request tools/call '"name":"get_feature","arguments":{"publication_id":"plac
 
 Документы обнаружения доступны по `/.well-known/oauth-protected-resource/mcp` и `/.well-known/oauth-authorization-server` на публичном адресе развёртывания. [Авторизация MCP](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
 
+#### Открыть объект по ссылке из MCP
+
+В результате `get_feature` блок `resource_link` содержит URI объекта, а дополнительный текстовый блок содержит `gateway_url`. Получатель открывает `gateway_url` через шлюз со своим сеансом браузера или персональным токеном. Для чтения ресурса клиент отправляет его URI в `params.uri` запроса `resources/read` со своим OAuth-токеном MCP. Для `2026-07-28` передайте тот же URI в заголовке `Mcp-Name`.
+
+Токены и сеансы остаются на стороне клиентов. Ссылки действуют, пока доступен маршрут и у получателя есть право на публикацию. После отзыва разрешения следующее чтение закроется по обеим ссылкам. В динамической публикации следующий запрос может вернуть обновлённый объект. В `2026-07-28` ответ `resources/read` для объекта содержит `ttlMs: 0` и `cacheScope: "private"`. [Ресурсы MCP](https://modelcontextprotocol.io/specification/2026-07-28/server/resources)
+
 #### Выборка Features через MCP
 
 Передайте `publication_id` в `query_features`. Доступные фильтры перечислены в `protocol_metadata.filters` после проверки прав. `bbox` задаётся массивом из четырёх координат CRS84 в порядке запад, юг, восток, север. `datetime` принимает момент или интервал. Для PostGIS можно добавить `cql2_text` или `cql2_json` с выражением CQL2.

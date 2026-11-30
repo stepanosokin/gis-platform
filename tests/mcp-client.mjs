@@ -20,11 +20,12 @@ export function mcpRequest(gateway, method, { id, params, version, session, head
 }
 
 export function modernMcpRequest(gateway, method, { params, headers, timeout, version = modernMcpVersion } = {}) {
+  const name = method === 'tools/call' ? params.name : method === 'resources/read' ? params.uri : undefined;
   return mcpRequest(gateway, method, {
     id: 1,
     version,
     timeout,
-    headers: { 'Mcp-Method': method, ...(method === 'tools/call' && { 'Mcp-Name': params.name }), ...headers },
+    headers: { 'Mcp-Method': method, ...(name !== undefined && { 'Mcp-Name': name }), ...headers },
     params: {
       _meta: {
         'io.modelcontextprotocol/protocolVersion': version,
@@ -36,10 +37,12 @@ export function modernMcpRequest(gateway, method, { params, headers, timeout, ve
 }
 
 export function connectModernMcp(gateway, headers, timeout) {
-  return async (method, params) => {
+  return async (method, params, format = 'json') => {
     const response = await modernMcpRequest(gateway, method, { params, headers, timeout });
     assert.equal(response.status, 200);
-    const { result } = JSON.parse(await responseMessage(response));
+    const message = await responseMessage(response);
+    if (format === 'text') return message;
+    const { result } = JSON.parse(message);
     assert.equal(result.resultType, 'complete');
     return result;
   };

@@ -59,6 +59,7 @@ export interface McpConfiguration {
   oauthResource?: string;
   featuresLimits?: FeaturesConfig['featuresLimits'];
   mapsRead?: true;
+  featureResources?: true;
 }
 
 export async function hasMcp(directory: string) {

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { McpServer } from '@modelcontextprotocol/server';
+import { ResourceNotFoundError, ResourceTemplate, type McpServer } from '@modelcontextprotocol/server';
 import { getFeatureTool, mcpReadPort, queryFeaturesTool, type McpConfiguration } from './mcp-config.js';
 import { mcpIdentityHeader } from './mcp-auth-contract.js';
 
@@ -12,6 +12,7 @@ const exactJson = JSON as unknown as {
 const rawNumber = z.unknown().refine(exactJson.isRawJSON).meta({ type: 'number' });
 const maxFeatureBytes = 32 * 1024 * 1024;
 const providerDeadlineMs = 30_000;
+const featureMimeType = 'application/geo+json';
 
 const feature = z.looseObject({
   type: z.literal('Feature'),
@@ -22,6 +23,7 @@ const feature = z.looseObject({
 
 class OversizedResponse extends Error {}
 class FeaturesGatewayError extends Error {}
+class FeatureNotFound extends Error {}
 
 async function readText(response: Response, maxBytes: number) {
   const reader = response.body?.getReader();
@@ -56,7 +58,77 @@ function gatewayItemsRequest(publicUrl: URL, publication: FeaturesPublication, c
     headers: new Headers(publication.access !== 'public' && confirmation ? { [mcpIdentityHeader]: confirmation } : {}) };
 }
 
-export function registerFeaturesTool(server: McpServer, publications: McpConfiguration['publications'], confirmation?: string) {
+function featureUrl(publication: FeaturesPublication, id: string | number) {
+  const collection = new URL(publication.url);
+  return new URL(`${collection.pathname}/items/${encodeURIComponent(id)}?f=json`, collection);
+}
+
+async function readFeature(publication: FeaturesPublication, publicUrl: URL, signal: AbortSignal, confirmation?: string) {
+  const { url, headers } = gatewayItemsRequest(publicUrl, publication, confirmation);
+  const timeout = AbortSignal.timeout(providerDeadlineMs);
+  try {
+    const response = await fetch(url, { redirect: 'error', signal: AbortSignal.any([signal, timeout]), headers });
+    if (!response.ok) {
+      await response.body?.cancel();
+      if (response.status === 401 || response.status === 403) throw new FeatureNotFound('Публикация не найдена');
+      if (response.status === 404) throw new FeatureNotFound('Объект не найден');
+      throw new Error(`Шлюз вернул HTTP ${response.status} при чтении объекта`);
+    }
+    const text = await readText(response, maxFeatureBytes);
+    return { text, feature: feature.parse(parseGeoJson(text)) };
+  } catch (error) {
+    if (timeout.aborted) throw new Error('Время чтения объекта истекло. Повторите запрос.');
+    if (error instanceof OversizedResponse) {
+      throw new Error(`Объект больше 32 МиБ. Полный объект доступен через шлюз: ${publicUrl.href}`);
+    }
+    if (error instanceof TypeError) throw new Error('Не удалось прочитать ответ шлюза');
+    if (error instanceof z.ZodError || error instanceof SyntaxError) {
+      throw new Error('Шлюз не вернул объект GeoJSON');
+    }
+    throw error;
+  }
+}
+
+function featureResourceUri(authority: string, publicationId: string, featureId: string | number) {
+  return `gis-feature://${authority}/publications/${encodeURIComponent(publicationId)}/items/${encodeURIComponent(featureId)}`;
+}
+
+function readResourceId(value: unknown) {
+  if (typeof value !== 'string') return null;
+  try {
+    const id = decodeURIComponent(value);
+    return id && id !== '.' && id !== '..' ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+export function registerFeatureResources(server: McpServer, publications: FeaturesPublication[], authority: string,
+  confirmation?: string) {
+  const template = new ResourceTemplate(`gis-feature://${authority}/publications/{publication_id}/items/{feature_id}`, { list: undefined });
+  server.registerResource('GIS Platform Feature', template, {
+    description: 'Объект GeoJSON. Данные и актуальные права проверяются при каждом чтении.', mimeType: featureMimeType,
+    cacheHint: { ttlMs: 0, cacheScope: 'private' },
+  }, async (uri, { publication_id, feature_id }, { mcpReq: { signal } }) => {
+    const publicationId = readResourceId(publication_id);
+    const featureId = readResourceId(feature_id);
+    const publication = publications.find(({ id }) => id === publicationId);
+    const missing = () => new ResourceNotFoundError(uri.href, 'Ресурс не найден');
+    if (!publication || featureId === null || uri.href !== featureResourceUri(authority, publication.id, featureId)) {
+      throw missing();
+    }
+    try {
+      const { text } = await readFeature(publication, featureUrl(publication, featureId), signal, confirmation);
+      return { contents: [{ uri: uri.href, mimeType: featureMimeType, text }] };
+    } catch (error) {
+      if (error instanceof FeatureNotFound) throw missing();
+      throw error;
+    }
+  });
+}
+
+export function registerFeaturesTool(server: McpServer, publications: FeaturesPublication[], confirmation?: string,
+  resourceAuthority?: string) {
   server.registerTool(getFeatureTool, {
     description: 'Прочитать объект GeoJSON по ID в доступной публикации OGC API — Features.',
     inputSchema: z.object({
@@ -70,34 +142,16 @@ export function registerFeaturesTool(server: McpServer, publications: McpConfigu
     const publication = publications.find(({ id }) => id === publication_id);
     if (!publication) throw new Error('Публикация не найдена');
 
-    const collection = new URL(publication.url);
-    const path = `${collection.pathname}/items/${encodeURIComponent(feature_id)}?f=json`;
-    const publicUrl = new URL(path, collection);
-    const { url, headers } = gatewayItemsRequest(publicUrl, publication, confirmation);
-    const timeout = AbortSignal.timeout(providerDeadlineMs);
-    try {
-      const response = await fetch(url, { redirect: 'error', signal: AbortSignal.any([signal, timeout]),
-        headers });
-      if (!response.ok) {
-        await response.body?.cancel();
-        if (response.status === 401 || response.status === 403) throw new Error('Публикация не найдена');
-        if (response.status === 404) throw new Error('Объект не найден');
-        throw new Error(`Шлюз вернул HTTP ${response.status} при чтении объекта`);
-      }
-      const text = await readText(response, maxFeatureBytes);
-      const result = feature.parse(parseGeoJson(text));
-      return { content: [{ type: 'text', text }], structuredContent: result };
-    } catch (error) {
-      if (timeout.aborted) throw new Error('Время чтения объекта истекло. Повторите запрос.');
-      if (error instanceof OversizedResponse) {
-        throw new Error(`Объект больше 32 МиБ. Полный объект доступен через шлюз: ${publicUrl.href}`);
-      }
-      if (error instanceof TypeError) throw new Error('Не удалось прочитать ответ шлюза');
-      if (error instanceof z.ZodError || error instanceof SyntaxError) {
-        throw new Error('Шлюз не вернул объект GeoJSON');
-      }
-      throw error;
-    }
+    const publicUrl = featureUrl(publication, feature_id);
+    const { text, feature } = await readFeature(publication, publicUrl, signal, confirmation);
+    return {
+      content: [{ type: 'text' as const, text }, ...(resourceAuthority ? [
+        { type: 'text' as const, text: JSON.stringify({ gateway_url: publicUrl.href }) },
+        { type: 'resource_link' as const, uri: featureResourceUri(resourceAuthority, publication_id, feature_id),
+          name: String(feature_id), mimeType: featureMimeType },
+      ] : [])],
+      structuredContent: feature,
+    };
   });
 }
 

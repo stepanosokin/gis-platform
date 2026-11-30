@@ -6,7 +6,7 @@ import express from 'express';
 import { readFeaturesConfig } from './config.js';
 import { mcpPublications, type McpConfiguration } from './mcp-config.js';
 import { registerCatalogTools } from './mcp-catalog.js';
-import { registerFeaturesTool, registerQueryFeaturesTool } from './mcp-features.js';
+import { registerFeatureResources, registerFeaturesTool, registerQueryFeaturesTool } from './mcp-features.js';
 import { registerMapTool } from './mcp-maps.js';
 import { mcpBearerToken, mcpIdentityPath, mcpProtectedResource, mcpReadScope } from './mcp-auth-contract.js';
 
@@ -24,6 +24,7 @@ publications.sort((left, right) => left.id < right.id ? -1 : left.id > right.id 
 const resource = settings.catalogVersion === 2 && settings.oauthResource ? new URL(settings.oauthResource) : null;
 const featuresLimits = settings.catalogVersion === 2 ? settings.featuresLimits : undefined;
 const mapsRead = settings.catalogVersion === 2 && settings.mapsRead === true;
+const featureResourceAuthority = settings.catalogVersion === 2 && settings.featureResources ? new URL(origin).host : undefined;
 const resourceMetadataUrl = new URL(mcpProtectedResource, origin).href;
 const publicPublications = publications.filter(({ access }) => access === 'public');
 const app = express();
@@ -37,7 +38,7 @@ const legacyVersion = '2025-11-25';
 const supportedVersions = ['2026-07-28', legacyVersion];
 const handler = createMcpHandler(({ era, authInfo }) => {
   const server = new McpServer({ name: 'GIS Platform', version: '0.1.0' }, {
-    capabilities: { tools: {} },
+    capabilities: { tools: {}, ...(featureResourceAuthority && { resources: { listChanged: false } }) },
     supportedProtocolVersions: era === 'legacy' ? [legacyVersion] : supportedVersions,
   });
   const allowed = authInfo?.extra?.allowed;
@@ -46,8 +47,9 @@ const handler = createMcpHandler(({ era, authInfo }) => {
   const proof = authInfo?.extra?.confirmation;
   const confirmation = typeof proof === 'string' ? proof : undefined;
   registerCatalogTools(server, visible, { featuresQuery: Boolean(featuresLimits), mapsRead });
+  if (featureResourceAuthority) registerFeatureResources(server, features, featureResourceAuthority, confirmation);
   if (features.length) {
-    registerFeaturesTool(server, features, confirmation);
+    registerFeaturesTool(server, features, confirmation, featureResourceAuthority);
     if (featuresLimits) registerQueryFeaturesTool(server, features, featuresLimits, confirmation);
   }
   const maps = visible.filter(({ protocol }) => protocol === 'maps');

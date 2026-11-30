@@ -221,7 +221,14 @@ test('MCP distinguishes a missing public feature from a missing publication and 
   const missing = await read('places', 'missing');
   assert.equal(missing.isError, true);
   assert.match(missing.content[0].text, /Объект не найден/);
-  assert.equal((await read('places', 'area/east')).structuredContent.id, 'area/east');
+  const east = await read('places', 'area/east');
+  assert.equal(east.structuredContent.id, 'area/east');
+  const { uri } = east.content.find(({ type }) => type === 'resource_link');
+  assert.match(uri, /\/items\/area%2Feast$/);
+  for (const mcp of [request, connectModernMcp(gateway)]) {
+    const { contents } = await mcp('resources/read', { uri });
+    assert.equal(JSON.parse(contents[0].text).id, 'area/east');
+  }
   const publication = await read('missing', 'central');
   assert.equal(publication.isError, true);
   assert.match(publication.content[0].text, /Публикация не найдена/);
@@ -233,4 +240,7 @@ test('MCP keeps the precision of a large integer property in structured GeoJSON'
     name: 'get_feature', arguments: { publication_id: 'places', feature_id: 'central' },
   }, 'text');
   assert.match(result, /"structuredContent":\{.*"external_id":9007199254740993\b/);
+  const { uri } = JSON.parse(result).result.content.find(({ type }) => type === 'resource_link');
+  const { contents } = await request('resources/read', { uri });
+  assert.match(contents[0].text, /"external_id"\s*:\s*9007199254740993\b/);
 });
