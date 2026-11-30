@@ -149,6 +149,14 @@ async function runPostgisTests() {
   }));
 }
 
+async function runFeaturesExport() {
+  run('build-export-cli', process.execPath, ['node_modules/typescript/bin/tsc']);
+  const port = await freePort();
+  console.log(run('test-features-export', process.execPath, ['--test', 'tests/features-export.test.mjs'], {
+    ...stackEnvironment, GIS_TEST_PUBLIC_URL: `http://localhost:${port}`, GIS_TEST_RESULTS: results,
+  }));
+}
+
 async function runFeaturesFilesTests() {
   run('build-files-cli', process.execPath, ['node_modules/typescript/bin/tsc']);
   const parquetImage = 'gis-platform-pygeoapi-parquet:0.24.0-arrow-23.0.1';
@@ -371,6 +379,10 @@ const providerSuites = new Map([
 ]);
 
 console.log(`Results: ${results}`);
+if (mode === '--features-export') {
+  await runFeaturesExport();
+  process.exit(0);
+}
 if (!mode && process.env.GIS_TEST_PYTHON) {
   console.log(run('test-acceptance-probe', process.execPath, ['--test', 'tests/acceptance.test.mjs']));
 }
