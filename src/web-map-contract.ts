@@ -4,6 +4,7 @@ export const webMapDevicePath = webMapPath + '/device';
 export const webMapTokenPath = webMapPath + '/token';
 export const webMapConsentPath = webMapPath + '/consent';
 export const webMapDeviceGrant = 'urn:ietf:params:oauth:grant-type:device_code';
+export const webMapRefreshGrant = 'refresh_token';
 export const publicationIdPattern = /^[a-z][a-z0-9-]{0,62}$/;
 export const webMapTemplateTool = 'get_web_map_template';
 export const webMapAssets = ['map.js', 'web-map-contract.js', 'maplibre-gl.mjs', 'maplibre-gl-worker.mjs', 'maplibre-gl.css'] as const;

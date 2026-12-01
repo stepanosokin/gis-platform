@@ -6,9 +6,9 @@ import { escapeHtml } from './platform-landing.js';
 import { publicationAccess, type PublicationReader } from './publication-access.js';
 import { publicationBearer } from './personal-tokens.js';
 import { publicationIdPattern, webMapConsentPath, webMapDeviceGrant, webMapDevicePath, webMapDescriptorPath, webMapPath,
-  webMapTokenPath, type WebMapPublication } from './web-map-contract.js';
+  webMapRefreshGrant, webMapTokenPath, type WebMapPublication } from './web-map-contract.js';
 import { createWebMapRequest, decideWebMapRequest, deviceCodePattern, pollWebMapRequest, readWebMapRequest,
-  readWebMapToken, isWebMapToken } from './web-map-grants.js';
+  readWebMapToken, isWebMapToken, refreshNoncePattern, refreshWebMapGrant } from './web-map-grants.js';
 import type { Publication } from './config.js';
 
 type Session = { userId: string; sessionId: string };
@@ -64,11 +64,19 @@ export function mountWebMapAccess(app: Express, pool: Pool, settings: Settings) 
   });
   app.post(webMapTokenPath, form, async (req, res) => {
     if (!postedByMap(req)) return res.status(403).end();
+    if (req.body?.grant_type === webMapRefreshGrant) {
+      const { refresh_token: refresh, refresh_nonce: nonce } = req.body;
+      if (typeof refresh !== 'string' || typeof nonce !== 'string' || !refreshNoncePattern.test(nonce)) {
+        return res.status(400).json({ error: 'invalid_request' });
+      }
+      const result = await refreshWebMapGrant(pool, resource, refresh, nonce, settings.secret);
+      return res.status(result.error ? 400 : 200).json(result);
+    }
     const code = req.body?.device_code;
     if (req.body?.grant_type !== webMapDeviceGrant || typeof code !== 'string' || !deviceCodePattern.test(code)) {
       return res.status(400).json({ error: 'invalid_request' });
     }
-    const result = await pollWebMapRequest(pool, resource, code);
+    const result = await pollWebMapRequest(pool, resource, code, settings.secret);
     res.status(result.error ? 400 : 200).json(result);
   });
 

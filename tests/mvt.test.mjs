@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -53,6 +53,15 @@ async function waitForDatabase(container = database) {
 
 function sql(statement, container = database) {
   return command('docker', ['exec', '-i', container, 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres'], statement);
+}
+
+// Move deadlines in the disposable fixture. Observe expiry through the gateway or Chrome.
+function moveWebMapFixtureDeadlines(statement) {
+  const container = docker('ps', '-q', '--filter', `label=com.docker.compose.project=${project}`,
+    '--filter', 'label=com.docker.compose.service=postgres');
+  assert.ok(container);
+  command('docker', ['exec', '-i', container, 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1',
+    '-U', 'gis', '-d', 'gis'], statement);
 }
 
 function cli(...args) {
@@ -285,6 +294,30 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
     await request('/mvt/observations-hidden', 200, { headers: { Cookie: cookie, Origin: gateway } });
     await request('/mvt/observations-hidden', 401, { headers });
     await request('/mcp/web-map/v1/publications/observations-hidden', 404, { headers });
+    const refresh = (refresh_token, expected, refresh_nonce = randomUUID()) => request('/mcp/web-map/v1/token', expected, {
+      method: 'POST', headers: { Origin: 'null' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token, refresh_nonce }),
+    });
+    assert.ok(granted.refresh_token, 'consent returns a renewal credential along with the read token');
+    assert.ok(granted.grant_expires_in > granted.expires_in);
+    const operation = randomUUID();
+    const [refreshed, retried] = await Promise.all(
+      [operation, operation].map(async (nonce) => (await refresh(granted.refresh_token, 200, nonce)).json()));
+    assert.equal(retried.access_token, refreshed.access_token);
+    assert.equal(retried.refresh_token, refreshed.refresh_token);
+    assert.deepEqual(refreshed.publication_ids, granted.publication_ids);
+    assert.notEqual(refreshed.access_token, granted.access_token);
+    assert.notEqual(refreshed.refresh_token, granted.refresh_token);
+    const renewedHeaders = { Authorization: 'Bearer ' + refreshed.access_token, Origin: 'null' };
+    await request('/mvt/observations-copy', 200, { headers: renewedHeaders });
+    await request('/mvt/observations-copy', 200, { headers });
+    await request('/mvt/observations-hidden', 401, { headers: renewedHeaders });
+    moveWebMapFixtureDeadlines("UPDATE web_map_grant SET access_expires_at = now() - interval '1 second', " +
+      "previous_access_expires_at = now() - interval '1 second' WHERE approved = ARRAY['observations-copy'];");
+    await request('/mvt/observations-copy', 401, { headers: renewedHeaders });
+    const afterExpiry = await (await refresh(refreshed.refresh_token, 200)).json();
+    const afterExpiryHeaders = { Authorization: 'Bearer ' + afterExpiry.access_token, Origin: 'null' };
+    await request('/mvt/observations-copy', 200, { headers: afterExpiryHeaders });
     const scoped = await (await start('observations-hidden')).json();
     const site = new URL(scoped.verification_uri_complete);
     await request(site.pathname, 200, { method: 'POST', body: formFor(await pageFor(site)),
@@ -296,9 +329,14 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
     cli('access', 'revoke', 'observations-hidden', '--email', email);
     await request('/mvt/observations-hidden', 403, { headers: scopedHeaders });
     await request('/mcp/web-map/v1/publications/observations-hidden', 404, { headers: scopedHeaders });
+    moveWebMapFixtureDeadlines("UPDATE web_map_grant SET grant_expires_at = now() - interval '1 second' " +
+      "WHERE approved = ARRAY['observations-hidden'];");
+    assert.equal((await (await refresh(permit.refresh_token, 400)).json()).error, 'invalid_grant');
+    await request('/mvt/observations-hidden', 401, { headers: scopedHeaders });
     cli('users', 'block', '--email', email);
     cli('users', 'unblock', '--email', email);
-    await request('/mvt/observations-copy', 401, { headers });
+    await request('/mvt/observations-copy', 401, { headers: afterExpiryHeaders });
+    assert.equal((await (await refresh(afterExpiry.refresh_token, 400)).json()).error, 'invalid_grant');
     const freshCookie = await signIn(email, password);
     const fresh = await (await start('observations-copy')).json();
     const freshPage = new URL(fresh.verification_uri_complete);
@@ -308,10 +346,12 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
     const freshPermit = await (await poll(fresh.device_code, 200)).json();
     const freshHeaders = { Authorization: 'Bearer ' + freshPermit.access_token, Origin: 'null' };
     await request('/mvt/observations-copy', 200, { headers: freshHeaders });
+    const rotated = await (await refresh(freshPermit.refresh_token, 200)).json();
     const changed = await auth('change-password', { currentPassword: password, newPassword: randomBytes(24).toString('hex') },
       freshCookie);
     assert.equal(changed.status, 200);
     await request('/mvt/observations-copy', 401, { headers: freshHeaders });
+    assert.equal((await (await refresh(rotated.refresh_token, 400)).json()).error, 'invalid_grant');
   });
 
   await t.test('MCP returns the official web map template without credentials', async (t) => {
@@ -658,7 +698,7 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
         });
         assert.notEqual(template.isError, true);
         const html = template.content[0].text;
-        assert.doesNotMatch(html, /Title unavailable to this reader|gwm_|device_code|bearer/i);
+        assert.doesNotMatch(html, /Title unavailable to this reader|gwm_|gwr_|device_code|bearer/i);
         assert.ok(!html.includes(accessToken));
         const fileOptions = () => Array.from(document.querySelector('#gis-map-publication').options, (option) => option.value);
         const readOptions = (tab) => tab.evaluate(`(${fileOptions})()`);
@@ -678,8 +718,12 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
             };
             const click = (tab, selector) => tab.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
             const options = async (tab, expected) => {
-              await until(async () => (await readOptions(tab))?.join(',') === expected.join(','),
-                () => 'The local map did not update its accessible publications.');
+              let actual;
+              await until(async () => {
+                actual = await readOptions(tab);
+                return actual?.join(',') === expected.join(',');
+              }, () => 'The local map did not update its accessible publications. ' +
+                JSON.stringify({ expected, actual, responses: tab.responses.slice(-25) }));
             };
             const begin = async (tab) => {
               await tab.focus();
@@ -707,13 +751,16 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
             const sameCode = (request) => until(() => request.site.evaluate(
               `document.querySelector('#gis-approval-code')?.textContent === ${JSON.stringify(request.code)}`),
             () => 'The map and GIS Platform showed different confirmation codes.');
-            const select = async (tab, id) => {
+            const choose = async (tab, id) => {
               await tab.focus();
               await tab.evaluate(`(() => {
                 const select = document.querySelector('#gis-map-publication');
                 select.value = ${JSON.stringify(id)};
                 select.dispatchEvent(new Event('change'));
               })()`);
+            };
+            const select = async (tab, id) => {
+              await choose(tab, id);
               await ready(tab, 'Selecting ' + id);
             };
 
@@ -733,6 +780,26 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
             await sameCode(other);
             assert.equal(await other.site.evaluate('Boolean(document.querySelector("input[type=password]"))'), false);
 
+            await tab.evaluate(`(() => {
+              const original = window.setTimeout;
+              window.setTimeout = (callback, delay, ...args) => {
+                if (delay >= 240_000 && delay <= 300_000) {
+                  window.setTimeout = original;
+                  return original(callback, 1500, ...args);
+                }
+                return original(callback, delay, ...args);
+              };
+              const fetch = window.fetch;
+              window.fetch = async (...args) => {
+                const response = await fetch.apply(window, args);
+                if (args[1]?.body instanceof URLSearchParams &&
+                  args[1].body.get('grant_type') === 'refresh_token') {
+                  window.fetch = fetch;
+                  throw new TypeError('The network dropped the first refresh response.');
+                }
+                return response;
+              };
+            })()`);
             await click(first.site, 'button[value="allow"]');
             await options(tab, ['observations', 'observations-copy', id]);
             assert.deepEqual(await tab.evaluate(
@@ -747,8 +814,16 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
             assert.deepEqual(await readOptions(second), ['observations']);
             await other.site.close();
             await second.close();
+            const tokenResponses = (tab) => tab.responses.filter(({ path, status }) =>
+              path === '/mcp/web-map/v1/token' && status === 200).length;
+            await until(() => tokenResponses(tab) >= 3, () => 'The open map did not recover a dropped refresh.');
+            assert.deepEqual(await readOptions(tab), ['observations', 'observations-copy', id]);
+            assert.equal(await tab.evaluate('document.querySelector("#gis-access-request").hidden'), true);
+            moveWebMapFixtureDeadlines(`UPDATE web_map_grant SET previous_access_expires_at = now() - interval '1 second'
+              WHERE user_id = (SELECT id FROM "user" WHERE email = 'received-map-reader@example.test');`);
 
-            const forwarded = await openMap(await newContext());
+            const context = await newContext();
+            const forwarded = await openMap(context);
             await ready(forwarded, 'The forwarded map');
             const recipient = await begin(forwarded);
             await signInBrowser(recipient.site, guest);
@@ -760,7 +835,83 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
             await recipient.site.close();
             await select(forwarded, 'observations-copy');
             assert.ok(forwarded.responses.some(({ path, status }) => path === '/mvt/observations-copy' && status === 200));
+            cli('access', 'grant', id, '--email', guest);
+            await forwarded.reload();
+            await ready(forwarded, 'The reloaded map');
+            await options(forwarded, ['observations']);
+            const reloaded = await begin(forwarded);
+            assert.notEqual(reloaded.code, recipient.code);
+            await sameCode(reloaded);
+            await click(reloaded.site, 'button[value="allow"]');
+            await options(forwarded, ['observations', 'observations-copy', id]);
+            await reloaded.site.close();
+            await select(forwarded, id);
+            await forwarded.evaluate(`(() => {
+              const fetch = window.fetch;
+              window.fetch = (input, init) => {
+                if (new URL(input, location.href).pathname !== '/mvt/observations') return fetch.call(window, input, init);
+                window.fetch = fetch;
+                return new Promise((resolve) => {
+                  window.finishPublicLayer = () => resolve(fetch.call(window, input, init));
+                });
+              };
+            })()`);
+            cli('access', 'revoke', id, '--email', guest);
+            await forwarded.zoomIn();
+            await options(forwarded, ['observations', 'observations-copy']);
+            await until(() => forwarded.evaluate('typeof window.finishPublicLayer === "function"'),
+              () => 'The fallback public layer did not begin loading.');
+            assert.equal(await forwarded.evaluate('Boolean(document.querySelector("canvas"))'), false);
+            await forwarded.evaluate('window.finishPublicLayer(); void 0');
+            await ready(forwarded, 'The map after a publication right was revoked');
+            assert.ok(forwarded.responses.some(({ path, status }) =>
+              /^\/mvt\/styled-observations\/\d+\/\d+\/\d+$/.test(path) && status === 403));
+            await select(forwarded, 'observations-copy');
+            moveWebMapFixtureDeadlines(`UPDATE web_map_grant SET access_expires_at = now() - interval '1 second',
+              previous_access_expires_at = now() - interval '1 second'
+              WHERE user_id = (SELECT id FROM "user" WHERE email = 'received-map-guest@example.test');`);
+            const beforeRecovery = tokenResponses(forwarded);
+            await choose(forwarded, 'observations-copy');
+            await until(() => tokenResponses(forwarded) > beforeRecovery, () => 'The expired read token was not renewed.');
+            await ready(forwarded, 'The map after a successful recovery');
+            cli('users', 'block', '--email', guest);
+            cli('users', 'unblock', '--email', guest);
+            await forwarded.zoomIn();
+            await options(forwarded, ['observations']);
+            await ready(forwarded, 'The map after its grant was revoked');
+            assert.equal(await forwarded.evaluate('document.querySelector("#gis-access-request").hidden'), false);
+            await forwarded.close();
+            const reopened = await openMap(context);
+            await ready(reopened, 'A new tab after closing the map');
+            await options(reopened, ['observations']);
+            const last = await begin(reopened);
+            assert.notEqual(last.code, reloaded.code);
+            const session = await until(() => last.site.evaluate(`(() => {
+              if (document.querySelector('#gis-approval-code')) return 'signed-in';
+              if (document.querySelector('form[action="/api/auth/sign-in/email"]')) return 'sign-in';
+            })()`), () => 'The reopened map did not show a login or confirmation.');
+            if (session === 'sign-in') await signInBrowser(last.site, guest);
+            await sameCode(last);
+            await click(last.site, 'button[value="allow"]');
+            await options(reopened, ['observations', 'observations-copy']);
+            await last.site.close();
+            await reopened.focus();
+            await reopened.evaluate(`(() => {
+              const time = Date.now;
+              Date.now = () => time() + 9 * 60 * 60 * 1000;
+              document.dispatchEvent(new Event('visibilitychange'));
+            })()`);
+            await options(reopened, ['observations']);
+            assert.equal(await reopened.evaluate('document.querySelector("#gis-access-request").hidden'), false);
+            await reopened.close();
+            const beforeProtectedRead = tab.responses.length;
+            const renewals = tokenResponses(tab);
             await select(tab, id);
+            assert.equal(tokenResponses(tab), renewals, 'the scheduled renewal already updated this tab');
+            assert.ok(tab.responses.slice(beforeProtectedRead).some(({ path, status }) =>
+              path === root + '/style.json' && status === 200));
+            assert.equal(tab.responses.slice(beforeProtectedRead).some(({ path, status }) =>
+              path.startsWith(root + '/') && status === 401), false);
           } });
         assert.equal(evidence.protocol, 'file:');
         assert.equal(evidence.rendered, true);

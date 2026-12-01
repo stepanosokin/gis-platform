@@ -111,6 +111,13 @@ export async function inspectLocalWebMap({ html, gateway, results, name = 'publi
         async navigate(url) {
           assert.equal((await command('Page.navigate', { url }, sessionId)).errorText, undefined);
         },
+        reload: () => command('Page.reload', {}, sessionId),
+        async zoomIn() {
+          await this.evaluate('document.querySelector("canvas").focus()');
+          const key = { key: '+', code: 'Equal', windowsVirtualKeyCode: 187, modifiers: 8 };
+          await command('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key }, sessionId);
+          await command('Input.dispatchKeyEvent', { type: 'keyUp', ...key }, sessionId);
+        },
         focus: () => command('Page.bringToFront', {}, sessionId),
         close: () => command('Target.closeTarget', { targetId }),
         capture: () => command('Page.captureScreenshot', {}, sessionId),

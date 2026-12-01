@@ -1,6 +1,6 @@
-import type { LayerSpecification, Map as MapLibreMap, StyleSpecification } from 'maplibre-gl';
+import type { LayerSpecification, LngLatLike, Map as MapLibreMap, StyleSpecification } from 'maplibre-gl';
 import { supportsWebMap, webMapConsentPath, webMapDescriptorPath, webMapDeviceGrant, webMapDevicePath,
-  webMapTokenPath, type WebMapDescription, type WebMapPublication } from './web-map-contract.js';
+  webMapRefreshGrant, webMapTokenPath, type WebMapDescription, type WebMapPublication } from './web-map-contract.js';
 type TileJson = {
   tiles: string[];
   vector_layers?: { id: string }[];
@@ -17,10 +17,14 @@ function readHeaders(token?: string) {
   return token ? { Authorization: 'Bearer ' + token } : undefined;
 }
 
+class ReadError extends Error {
+  constructor(readonly status: number) { super(`HTTP ${status}`); }
+}
+
 async function readJson<T>(url: string, token?: string): Promise<T> {
   const response = await fetch(url, { headers: readHeaders(token), credentials: 'omit', redirect: 'error',
     signal: AbortSignal.timeout(10_000) });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  if (!response.ok) throw new ReadError(response.status);
   return response.json();
 }
 
@@ -72,8 +76,21 @@ type DeviceRequest = {
 };
 type AccessResult = {
   access_token: string;
+  refresh_token: string;
   publication_ids: string[];
   expires_in: number;
+  grant_expires_in: number;
+};
+
+type ActiveAccess = {
+  token: string;
+  refreshToken: string;
+  grantUntil: number;
+  refreshAt: number;
+  nonce?: string;
+  timer?: ReturnType<typeof setTimeout>;
+  pending?: boolean;
+  restoreView?: number;
 };
 
 async function submit(path: string, fields: Record<string, string>) {
@@ -193,48 +210,138 @@ async function openMap() {
   }
   const publicPublications: WebMapPublication[] = [];
   let publications = publicPublications;
-  let accessToken: string | undefined;
+  let access: ActiveAccess | undefined;
+  let control: ReturnType<typeof accessControls> | undefined;
   let map: MapLibreMap | undefined;
+  let center: LngLatLike = manifest.center;
+  let zoom = manifest.zoom;
   let view = 0;
+  const hiddenIds = () => manifest.publication_ids.filter((id) => !publications.some((item) => item.id === id));
   function updateSelection() {
     const selected = publicationSelect.value;
     publicationSelect.replaceChildren(...publications.map(({ id, title }) => new Option(title, id)));
     if (publications.some(({ id }) => id === selected)) publicationSelect.value = selected;
     publicationSelect.hidden = publications.length < 2;
   }
-  async function display() {
+  function showUnavailable() {
+    if (!control) return;
+    const unavailable = hiddenIds();
+    control.showUnavailable(unavailable);
+    control.panel.hidden = Boolean(access && !unavailable.length);
+  }
+  function endAccess(active: ActiveAccess) {
+    if (access !== active) return;
+    clearTimeout(active.timer);
+    access = undefined;
+    const showingPublic = publicPublications.some(({ id }) => id === publicationSelect.value);
+    publications = publicPublications;
+    updateSelection();
+    if (control) {
+      control.button.hidden = false;
+      control.report('Доступ закончился. Подтвердите чтение снова.');
+      showUnavailable();
+    }
+    if (!showingPublic) void display();
+  }
+  function scheduleRefresh(active: ActiveAccess, delay = active.refreshAt - Date.now()) {
+    clearTimeout(active.timer);
+    active.timer = setTimeout(() => { void refresh(active); }, Math.max(0, delay));
+  }
+  function acceptTokens(active: ActiveAccess, result: AccessResult) {
+    const now = Date.now();
+    active.token = result.access_token;
+    active.refreshToken = result.refresh_token;
+    active.nonce = undefined;
+    active.grantUntil = Math.min(active.grantUntil, now + result.grant_expires_in * 1000);
+    const lifetime = result.expires_in * 1000;
+    const expiresAt = now + lifetime;
+    active.refreshAt = expiresAt >= active.grantUntil - 1000 ? active.grantUntil :
+      expiresAt - Math.min(30_000, lifetime / 2);
+    scheduleRefresh(active);
+  }
+  async function refresh(active: ActiveAccess) {
+    if (active !== access) return;
+    if (Date.now() >= active.grantUntil) return endAccess(active);
+    if (active.pending) return;
+    active.pending = true;
+    try {
+      const response = await submit(webMapTokenPath, { grant_type: webMapRefreshGrant,
+        refresh_token: active.refreshToken, refresh_nonce: active.nonce ??= crypto.randomUUID() });
+      if (active !== access) return;
+      if (response.status === 400 && (await response.json()).error === 'invalid_grant') return endAccess(active);
+      if (!response.ok) throw new Error('Не удалось продлить доступ.');
+      const result = await response.json() as AccessResult;
+      if (active !== access) return;
+      acceptTokens(active, result);
+      const redraw = active.restoreView === view;
+      active.restoreView = undefined;
+      if (redraw) void display(false);
+    } catch {
+      if (active === access) scheduleRefresh(active, Math.min(5000, active.grantUntil - Date.now()));
+    } finally {
+      active.pending = false;
+    }
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && access && Date.now() >= access.refreshAt) void refresh(access);
+  });
+  function handleReadError(publication: WebMapPublication, currentView: number, error: unknown, recover: boolean) {
+    if (view !== currentView) return;
+    const status = error instanceof ReadError || error instanceof maplibre.AJAXError ? error.status : undefined;
+    if (access && !publicPublications.includes(publication)) {
+      if (status === 401 && recover) {
+        access.restoreView = currentView;
+        void refresh(access);
+        return;
+      }
+      if (status === 401 || status === 403) {
+        publications = publications.filter((item) => item !== publication);
+        updateSelection();
+        showUnavailable();
+        void display();
+        return;
+      }
+    }
+    showStatus('Не удалось загрузить ресурсы публикации.');
+  }
+  async function display(recover = true) {
     const currentView = ++view;
+    if (map) {
+      center = map.getCenter();
+      zoom = map.getZoom();
+      map.remove();
+      map = undefined;
+    }
     const publication = publications[publicationSelect.selectedIndex];
     if (!publication) {
-      map?.remove();
-      map = undefined;
       showStatus('Публикации карты недоступны.');
       return;
     }
-    const token = publicPublications.includes(publication) ? undefined : accessToken;
+    const anonymous = publicPublications.includes(publication);
+    const token = anonymous ? undefined : access?.token;
     showStatus('Загрузка карты…');
     try {
       const style = await styleFor(publication, token);
       if (currentView !== view) return;
-      const center = map?.getCenter() ?? manifest.center;
-      const zoom = map?.getZoom() ?? manifest.zoom;
-      map?.remove();
       const current = new maplibre.Map({ container: 'gis-map', style, center, zoom,
         // The gateway is cross-origin for file:// so same-origin credentials omit cookies.
         transformRequest: (url) => ({ url: publicationResource(url, publication), credentials: 'same-origin',
-          headers: readHeaders(token) }),
+          headers: readHeaders(anonymous ? undefined : access?.token) }),
       });
       map = current;
       let failed = false;
-      current.on('error', () => {
+      current.on('error', ({ error }) => {
         failed = true;
-        if (currentView === view) showStatus('Не удалось загрузить ресурсы публикации.');
+        handleReadError(publication, currentView, error, recover);
       });
       current.once('idle', () => {
-        if (currentView === view && !failed) status.hidden = true;
+        if (currentView === view) {
+          recover = true;
+          if (!failed) status.hidden = true;
+        }
       });
-    } catch {
-      if (currentView === view) showStatus('Не удалось загрузить ресурсы публикации.');
+    } catch (error) {
+      handleReadError(publication, currentView, error, recover);
     }
   }
   publicationSelect.addEventListener('change', () => { void display(); });
@@ -249,41 +356,30 @@ async function openMap() {
     if (first) void display();
   }));
   if (!publications.length) await display();
-  const missing = manifest.publication_ids.filter((id) => !publicPublications.some((publication) => publication.id === id));
+  const missing = hiddenIds();
   if (missing.length) {
-    const control = accessControls();
-    control.button.addEventListener('click', () => {
+    const controls = control = accessControls();
+    controls.button.addEventListener('click', () => {
       const popup = window.open('about:blank', '_blank');
       if (popup) popup.opener = null;
-      control.button.disabled = true;
-      void requestAccess(missing, control, popup).then(async (access) => {
-        if (!access) return;
-        const token = accessToken = access.access_token;
-        setTimeout(() => {
-          accessToken = undefined;
-          const showingPublic = publicPublications.some(({ id }) => id === publicationSelect.value);
-          publications = publicPublications;
-          updateSelection();
-          control.button.hidden = false;
-          control.panel.hidden = false;
-          control.report('Срок доступа истёк.');
-          control.showUnavailable(missing);
-          if (!showingPublic) void display();
-        }, access.expires_in * 1000);
-        const descriptors = await Promise.all(access.publication_ids.map((id) => loadPublication(id, token)));
-        if (accessToken !== token) return;
+      controls.button.disabled = true;
+      void requestAccess(missing, controls, popup).then(async (result) => {
+        if (!result) return;
+        const active: ActiveAccess = { token: '', refreshToken: '', grantUntil: Infinity, refreshAt: 0 };
+        access = active;
+        acceptTokens(active, result);
+        const descriptors = await Promise.all(result.publication_ids.map((id) => loadPublication(id, result.access_token)));
+        if (access !== active) return;
         const protectedPublications = descriptors.filter((publication) => publication !== undefined);
         const alreadyVisible = publicPublications.some(({ id }) => id === publicationSelect.value);
         publications = [...publicPublications, ...protectedPublications];
         updateSelection();
-        const unavailable = missing.filter((id) => !protectedPublications.some((publication) => publication.id === id));
-        control.report('');
-        control.showUnavailable(unavailable);
-        control.button.hidden = true;
-        control.panel.hidden = !unavailable.length;
+        controls.report('');
+        controls.button.hidden = true;
+        showUnavailable();
         if (!alreadyVisible) await display();
-      }).catch(() => control.report('Не удалось получить доступ. Попробуйте снова.')).finally(() => {
-        control.button.disabled = false;
+      }).catch(() => controls.report('Не удалось получить доступ. Попробуйте снова.')).finally(() => {
+        controls.button.disabled = false;
       });
     });
   }
