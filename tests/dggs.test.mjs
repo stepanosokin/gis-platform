@@ -2,18 +2,22 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { copyFile, readFile, writeFile } from 'node:fs/promises';
+import { get as httpGet } from 'node:http';
 import { get as httpsGet } from 'node:https';
 import { dirname, join, resolve } from 'node:path';
 import { text } from 'node:stream/consumers';
 import { test } from 'node:test';
-import { cellToParent } from 'h3-js';
+import { cellToLatLng, cellToParent } from 'h3-js';
 import { stringify } from 'yaml';
 import { auth, register, request, signIn } from './access-client.mjs';
 import { measureGateway } from './acceptance-probe.mjs';
+import { inspectLocalWebMap, localMapActions } from './local-web-map-browser.mjs';
+import { mapLibreBrowserOptions } from './maplibre-browser.mjs';
 import { connectMcp, connectModernMcp } from './mcp-client.mjs';
 import { startMcpAuthorization } from '../dist/mcp-oauth-client.js';
 
 const gateway = process.env.GIS_TEST_PUBLIC_URL;
+const tls = new URL(gateway).protocol === 'https:';
 const filename = process.env.GIS_TEST_CONFIG;
 const project = process.env.COMPOSE_PROJECT_NAME;
 const image = 'ghcr.io/landscapegeoinformatics/pydggsapi@sha256:2c2b1683a474243639d59849679e32a434ab5581a7e54ce02879213bf509ea63';
@@ -75,7 +79,7 @@ test('pydggsapi serves H3 snapshots through the configured gateway', async (t) =
   const platform = {
     schema_version: 1,
     server: { host: 'localhost', port: Number(new URL(gateway).port),
-      tls: { cert_file: 'https-cert.pem', key_file: 'https-key.pem', ca_file: 'https-cert.pem' } },
+      ...(tls && { tls: { cert_file: 'https-cert.pem', key_file: 'https-key.pem', ca_file: 'https-cert.pem' } }) },
     sources: Object.fromEntries(['dense', 'sparse'].map((name) => [name, {
       type: 'parquet', path: `${name}-v1.parquet`, id_field: 'h3_id', resolution: 7, properties: ['tally', 'metric'],
     }])),
@@ -112,14 +116,141 @@ test('pydggsapi serves H3 snapshots through the configured gateway', async (t) =
     cli('config', 'validate', filename);
     return cli('config', 'plan', filename).data;
   };
+  const fixture = JSON.parse(await readFile(join(directory, 'oracle.json'), 'utf8'));
+  const [lat, lon] = cellToLatLng(fixture.zero);
+  const featureId = 'grid/reference';
+  const featureRoot = (id) => `/pygeoapi/features/collections/${id}`;
+  platform.sources.reference = { type: 'geojson', path: 'reference.geojson' };
+  platform.features_limits = { default_items: 1, max_items: 2 };
+  await writeFile(join(directory, 'reference.geojson'), JSON.stringify({ type: 'FeatureCollection', features: [{
+    type: 'Feature', id: 'grid/nearby', geometry: { type: 'Point', coordinates: [lon - 0.02, lat] },
+    properties: { name: 'Nearby point' },
+  }, {
+    type: 'Feature', id: featureId, geometry: { type: 'Point', coordinates: [lon, lat] },
+    properties: { name: 'Reference point' },
+  }] }));
+  platform.providers.features = { type: 'pygeoapi' };
+  for (const access of ['public', 'registered', 'private']) {
+    platform.publications[access + '-point'] = {
+      source: 'reference', provider: 'features', protocol: 'features', access, title: `Point ${access}`,
+      description: 'Reference point', extent: [11.8, 45, 12.9, 45.9],
+    };
+  }
   const original = await plan();
   cli('config', 'apply', original.planId);
-  const fixture = JSON.parse(await readFile(join(directory, 'oracle.json'), 'utf8'));
+  await t.test('Chrome reads public, registered and private Features and H3 publications from the same local map',
+    tls ? { skip: 'Set GIS_TEST_DGGS_LOOPBACK_HTTP=1 for the local HTML in Chrome.' } : mapLibreBrowserOptions, async () => {
+      const author = 'grids-admin@example.test';
+      const reader = 'local-map-grid-reader@example.test';
+      const password = randomBytes(24).toString('hex');
+      await register(author, password);
+      await register(reader, password);
+      const cookie = await signIn(author, password);
+      const authorization = await startMcpAuthorization(`${gateway}/mcp`, 'http://127.0.0.1:8765/callback');
+      const authorizationUrl = new URL(authorization.authorizationUrl);
+      const consent = new URLSearchParams(authorizationUrl.search);
+      consent.set('decision', 'allow');
+      const accepted = await request(authorizationUrl.pathname, {
+        method: 'POST', redirect: 'manual', headers: { Origin: gateway, Cookie: cookie }, body: consent,
+      });
+      assert.equal(accepted.status, 303);
+      const token = (await authorization.exchange(accepted.headers.get('Location'))).access_token;
+      const publicIds = ['sparse', 'public-point'];
+      const registeredIds = ['registered-grid', 'registered-point'];
+      const privateIds = ['private-grid', 'private-point'];
+      const template = await connectModernMcp(gateway, { Authorization: `Bearer ${token}` })('tools/call', {
+        name: 'get_web_map_template', arguments: {
+          publication_ids: [...publicIds, ...registeredIds, ...privateIds], center: [lon, lat], zoom: 11,
+        },
+      });
+      assert.notEqual(template.isError, true, 'MCP must offer the same official HTML for H3 and Features publications');
+      const html = template.content[0].text;
+      assert.doesNotMatch(html, /Grid private-grid|Point private|device_code|gwm_|gwr_/);
+      assert.ok(!html.includes(token));
+      const evidence = await inspectLocalWebMap({ html, gateway, results: directory,
+        name: 'local-vector-map', color: [24, 122, 128],
+        async interact({ tab, findTab, until, openMap, newContext }) {
+          const { begin, choose, click, sameCode, signInBrowser } = localMapActions(findTab);
+          const options = async (target, expected) => {
+            let actual;
+            await until(async () => {
+              actual = await target.evaluate(`Array.from(document.querySelector('#gis-map-publication').options, option => option.value)`);
+              return actual.join(',') === expected.join(',');
+            }, () => 'The local map did not show the expected publication IDs: ' + JSON.stringify({
+              expected, actual, responses: target.responses, errors: target.errors,
+            }));
+          };
+          const draw = async (target, id) => {
+            await choose(target, id);
+            await until(() => target.evaluate(`Boolean(document.querySelector('canvas')) &&
+              document.querySelector('#gis-map-status').hidden`),
+            () => 'The local map did not draw ' + id + ': ' + JSON.stringify(target.responses));
+            await target.clickMapCenter();
+            const detail = await until(() => target.evaluate("document.querySelector('#gis-map-detail pre')?.textContent"),
+              () => 'The map did not display data for ' + id + ': ' + JSON.stringify(target.responses));
+            const data = JSON.parse(detail);
+            const isFeature = id.endsWith('-point');
+            const root = isFeature ? featureRoot(id) : collectionPath(id);
+            if (isFeature) {
+              assert.equal(data.name, 'Reference point');
+              assert.ok(target.responses.filter(({ path, status }) => path === root + '/items' && status === 200).length >= 2,
+                'The map should follow the collection’s next page.');
+            }
+            else {
+              assert.equal(data.zoneId, fixture.zero);
+              assert.deepEqual(data.values[id + '.tally'][0].data, [0]);
+            }
+            const paths = isFeature ? ['', '/items', '/items/' + encodeURIComponent(featureId)] :
+              ['', '/dggs', '/dggs/h3', '/dggs/h3/zones',
+                `/dggs/h3/zones/${fixture.zero}`, `/dggs/h3/zones/${fixture.zero}/data`];
+            for (const suffix of paths) {
+              assert.ok(target.responses.some(({ path, status }) => path === root + suffix && status === 200), root + suffix);
+            }
+          };
+          const confirm = async (target, titles) => {
+            const confirmation = await begin(target);
+            const { site } = confirmation;
+            await signInBrowser(site, reader, password);
+            await sameCode(confirmation);
+            assert.deepEqual(await site.evaluate("Array.from(document.querySelectorAll('main li'), item => item.textContent)"), titles);
+            await click(site, 'button[value="allow"]');
+            await until(() => site.evaluate("!document.querySelector('button[value=allow]')"),
+              () => 'The site did not record the reader’s decision.');
+            await site.close();
+          };
+          await options(tab, publicIds);
+          for (const id of publicIds) await draw(tab, id);
+          const deniedMap = await openMap(await newContext());
+          await confirm(deniedMap, ['Grid registered-grid', 'Point registered']);
+          await options(deniedMap, [...publicIds, ...registeredIds]);
+          for (const id of registeredIds) await draw(deniedMap, id);
+          for (const id of privateIds) {
+            assert.ok(await deniedMap.evaluate(`document.querySelector('#gis-access-unavailable').textContent.includes(${JSON.stringify(id)})`));
+            const root = id.endsWith('-point') ? featureRoot(id) : collectionPath(id);
+            assert.ok(!deniedMap.responses.some(({ path }) => path.startsWith(root)));
+          }
+          await deniedMap.close();
+          for (const id of privateIds) cli('access', 'grant', id, '--email', reader);
+          await confirm(tab, ['Grid registered-grid', 'Point registered', 'Grid private-grid', 'Point private']);
+          await options(tab, [...publicIds, ...registeredIds, ...privateIds]);
+          for (const id of privateIds) await draw(tab, id);
+        },
+      });
+      assert.equal(evidence.protocol, 'file:');
+      assert.equal(evidence.rendered, true);
+      for (const [root, count] of [[collectionPath('private-grid'), 6], [featureRoot('private-point'), 3]]) {
+        const protectedReads = evidence.requests.filter(({ method, path, authorization }) =>
+          method === 'GET' && path.startsWith(root) && authorization !== undefined);
+        assert.ok(protectedReads.length >= count, root);
+        assert.ok(protectedReads.every(({ authorization, cookie }) => authorization && !cookie), root);
+      }
+    });
   const base = zonesPath('sparse');
   const dataUrl = new URL(`${base}/${fixture.zero}/data?zone-depth=0`, gateway);
-  // Compose may recreate Caddy. Use an independent TLS connection for the first read after apply.
+  // Compose may recreate Caddy. Use an independent connection for the first read after apply.
   const readSnapshot = () => new Promise((done, fail) => {
-    const outgoing = httpsGet(dataUrl, { agent: false, signal: AbortSignal.timeout(10_000) }, async (response) => {
+    const getSnapshot = tls ? httpsGet : httpGet;
+    const outgoing = getSnapshot(dataUrl, { agent: false, signal: AbortSignal.timeout(10_000) }, async (response) => {
       try {
         assert.equal(response.statusCode, 200);
         assert.equal(response.headers['cache-control'], 'no-store');
@@ -300,7 +431,7 @@ test('pydggsapi serves H3 snapshots through the configured gateway', async (t) =
     measureGateway('dggs', ['dense', 'sparse'].map((collection) => ({
       path: `${zonesPath(collection)}?${bboxQuery(large, 10000)}`,
       features: Object.keys(fixture.cells[collection]).length,
-    })), gateway, join(directory, 'https-cert.pem'));
+    })), gateway, tls ? join(directory, 'https-cert.pem') : undefined);
   });
 
   await t.test('canonical catalogs, Swagger, OpenAPI and collection routes obey access grants', async () => {

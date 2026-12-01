@@ -15,6 +15,45 @@ async function until(read, message) {
   assert.fail(message());
 }
 
+export function localMapActions(findTab) {
+  const click = (tab, selector) => tab.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  const choose = async (tab, id) => {
+    await tab.focus();
+    await tab.evaluate(`(() => {
+      const select = document.querySelector('#gis-map-publication');
+      select.value = ${JSON.stringify(id)};
+      select.dispatchEvent(new Event('change'));
+    })()`);
+  };
+  const begin = async (tab) => {
+    await tab.focus();
+    await until(() => tab.evaluate('Boolean(document.querySelector("#gis-access-request"))'),
+      () => 'The map did not offer to request access.');
+    await click(tab, '#gis-access-request');
+    const info = await until(async () => {
+      const code = await tab.evaluate('document.querySelector("#gis-access-code")?.textContent');
+      const url = await tab.evaluate('document.querySelector("#gis-access-link")?.href');
+      return code && url && { code, url };
+    }, () => 'The map did not publish its confirmation code.');
+    return { ...info, site: await findTab(info.url) };
+  };
+  const signInBrowser = async (site, address, password) => {
+    const login = 'form[action="/api/auth/sign-in/email"]';
+    await until(() => site.evaluate(`Boolean(document.querySelector('${login}'))`),
+      () => 'The confirmation site did not ask for login.');
+    await site.evaluate(`(() => {
+      const form = document.querySelector('${login}');
+      form.elements.namedItem('email').value = ${JSON.stringify(address)};
+      form.elements.namedItem('password').value = ${JSON.stringify(password)};
+      form.requestSubmit();
+    })()`);
+  };
+  const sameCode = (request) => until(() => request.site.evaluate(
+    `document.querySelector('#gis-approval-code')?.textContent === ${JSON.stringify(request.code)}`),
+  () => 'The map and GIS Platform showed different confirmation codes.');
+  return { begin, choose, click, sameCode, signInBrowser };
+}
+
 export async function inspectLocalWebMap({ html, gateway, results, name = 'public-web-map', color, interact }) {
   const file = join(results, name + '.html');
   await writeFile(file, html);
@@ -69,6 +108,11 @@ export async function inspectLocalWebMap({ html, gateway, results, name = 'publi
       } else if (method === 'Network.responseReceived' && params.response.url.startsWith(gateway + '/')) {
         const { url, status } = params.response;
         observed.get(sessionId)?.responses.push({ path: new URL(url).pathname, status });
+      } else if (method === 'Network.loadingFailed') {
+        const page = observed.get(sessionId);
+        const request = page?.requests.get(sessionId + ':' + params.requestId);
+        if (request?.path) page.errors.push({ path: request.path, error: params.errorText,
+          reason: params.blockedReason ?? params.corsErrorStatus?.corsError });
       } else if (method === 'Network.requestWillBeSent' || method === 'Network.requestWillBeSentExtraInfo') {
         const page = observed.get(sessionId);
         if (!page) return;
@@ -94,11 +138,13 @@ export async function inspectLocalWebMap({ html, gateway, results, name = 'publi
       const { sessionId } = await command('Target.attachToTarget', { targetId, flatten: true });
       const responses = [];
       const requests = new Map();
-      observed.set(sessionId, { responses, requests });
+      const errors = [];
+      observed.set(sessionId, { responses, requests, errors });
       await command('Network.enable', {}, sessionId);
       await command('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId);
       return {
         responses,
+        errors,
         get requests() {
           return [...requests.values()].filter(({ path }) => path);
         },
@@ -112,6 +158,14 @@ export async function inspectLocalWebMap({ html, gateway, results, name = 'publi
           assert.equal((await command('Page.navigate', { url }, sessionId)).errorText, undefined);
         },
         reload: () => command('Page.reload', {}, sessionId),
+        async clickMapCenter() {
+          const point = await this.evaluate(`(() => {
+            const { x, y, width, height } = document.querySelector('canvas').getBoundingClientRect();
+            return { x: x + width / 2, y: y + height / 2 };
+          })()`);
+          await command('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point }, sessionId);
+          await command('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point }, sessionId);
+        },
         async zoomIn() {
           await this.evaluate('document.querySelector("canvas").focus()');
           const key = { key: '+', code: 'Equal', windowsVirtualKeyCode: 187, modifiers: 8 };
@@ -145,7 +199,7 @@ export async function inspectLocalWebMap({ html, gateway, results, name = 'publi
         ready: document.querySelector('#gis-map-status')?.hidden,
         message: document.querySelector('#gis-map-status')?.textContent })`);
       return page.protocol === 'file:' && page.canvas && page.ready;
-    }, () => JSON.stringify({ page, responses, instrumentationErrors }));
+    }, () => JSON.stringify({ page, responses, errors: mainTab.errors, instrumentationErrors }));
     const { data } = await mainTab.capture();
     const screenshot = Buffer.from(data, 'base64');
     await writeFile(join(results, name + '.png'), screenshot);

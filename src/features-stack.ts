@@ -398,6 +398,10 @@ ${webMapAccess}${webMapProtected}
 		respond 404
 	}
 ` : '';
+  const legacyFeatureIds = publications.filter(([, entry]) => entry.protocol === 'features').map(([id]) => id);
+  const legacyFeaturesCors = mcpHost && legacyFeatureIds.length ? corsRoutes('legacyFeaturesCors',
+    `path_regexp ^/features/${collectionRoute(legacyFeatureIds, 'features')}$`,
+    [...new Set([...webMapOrigins, ...config.cors?.allowed_origins ?? []])]) : '';
   const managed = config.providers && managedGatewayRoutes(config, collectionRoute, featuresHtmlPolicy);
   const routes = managed ? `${mcp}${webMap}${oauth}${home}${accounts}${instancePage}\n${managed.routes}
 	handle {
@@ -406,6 +410,7 @@ ${webMapAccess}${webMapProtected}
 	}
 ` : `
 ${mcp}${webMap}${oauth}${home}${accounts}
+${legacyFeaturesCors}
 ${metadataRoutes}
 ${config.auth ? publicationRoutes(protectedIds, false) + publicationRoutes(publicIds, true) : ''}
 	@features {
@@ -607,8 +612,12 @@ function managedGatewayRoutes(config: FeaturesConfig,
     } else if (tiles || dggs) {
       const paths = ['/?', '/collections', '/openapi',
         '/conformance', ...(dggs ? ['/docs'] : ['/[Tt]ileMatrixSets(/[^/]+)?'])];
-      if (entries.length) paths.push('/' + collectionRoute(entries.map(([id]) => id), dggs ? 'dggs' : 'tiles'));
+      if (tiles && entries.length) paths.push('/' + collectionRoute(entries.map(([id]) => id), 'tiles'));
       routes.push(corsRoutes(`cors${rootIndex}`, `path_regexp ^${root}(${paths.join('|')})$`, origins));
+    }
+    if ((protocol === 'features' || dggs) && entries.length) {
+      routes.push(corsRoutes(`cors${routes.length}`, `path_regexp ^${root}/${collectionRoute(entries.map(([id]) => id), protocol)}$`,
+        fileMapOrigins));
     }
     if (hasProtocolMetadata(route)) routes.push(`
 	@metadata${rootIndex} {

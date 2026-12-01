@@ -218,7 +218,7 @@ async function runTileTests(suite) {
     GIS_ADMIN_KEY_FILE: join(results, 'operator-key.pem'),
   } : {};
   if (withAdmin) makeAdminCertificates();
-  const tls = suite === 'dggs';
+  const tls = suite === 'dggs' && process.env.GIS_TEST_DGGS_LOOPBACK_HTTP !== '1';
   if (tls) makeGatewayCertificate(suite);
   try {
     console.log(run(`test-${suite}`, process.execPath, ['--test', ...filter, `tests/${suite}.test.mjs`], {

@@ -15,7 +15,7 @@ const view = z.strictObject({
 
 export function registerWebMapTemplate(server: McpServer, publications: McpConfiguration['publications'], gateway: string) {
   server.registerTool(webMapTemplateTool, {
-    description: 'Подготовить официальный HTML-шаблон GIS Platform для доступных вам публикаций MVT. ' +
+    description: 'Подготовить официальный HTML-шаблон GIS Platform для доступных вам публикаций Features, MVT и DGGS. ' +
       'Сохраните текст результата в файл .html и откройте его в Chrome.',
     annotations: { readOnlyHint: true },
     inputSchema: view,
@@ -41,11 +41,14 @@ html, body { height: 100%; margin: 0 }
 #gis-map-status, #gis-map-publication { position: absolute; z-index: 1; left: 1rem; font: 1rem system-ui; background: white; color: #1b282d; padding: .5rem }
 #gis-map-status { bottom: 1rem }
 #gis-map-publication { top: 1rem }
+#gis-map-detail { position: absolute; z-index: 1; top: 1rem; right: 1rem; max-width: min(26rem, 45vw); max-height: 45vh; overflow: auto; padding: .5rem; background: white; color: #1b282d }
+#gis-map-detail pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere }
 </style>
 </head>
 <body>
 <main id="gis-map" aria-label="Карта"></main>
 <select id="gis-map-publication" aria-label="Публикация" hidden></select>
+<aside id="gis-map-detail" aria-label="Данные выбранного объекта" hidden></aside>
 <p id="gis-map-status" role="status">Загрузка карты…</p>
 <script type="application/json" id="gis-web-map">${serialized}</script>
 <script type="module" src="${base}/map.js"></script>
@@ -60,7 +63,7 @@ export function registerWebMapRoutes(app: Express) {
   for (const asset of webMapAssets) {
     const assetUrl = asset === 'map.js'
       ? new URL('./web-map-v1.js', import.meta.url)
-      : asset === 'web-map-contract.js' ? new URL('./web-map-contract.js', import.meta.url)
+      : asset.startsWith('web-map-') ? new URL('./' + asset, import.meta.url)
         : new URL(import.meta.resolve('maplibre-gl/dist/' + asset));
     app.get(webMapPath + '/' + asset, (_req, res) => {
       res.set('X-Content-Type-Options', 'nosniff').sendFile(fileURLToPath(assetUrl), { cacheControl: false });

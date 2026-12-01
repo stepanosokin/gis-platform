@@ -1,6 +1,7 @@
 import type { LayerSpecification, LngLatLike, Map as MapLibreMap, StyleSpecification } from 'maplibre-gl';
 import { supportsWebMap, webMapConsentPath, webMapDescriptorPath, webMapDeviceGrant, webMapDevicePath,
   webMapRefreshGrant, webMapTokenPath, type WebMapDescription, type WebMapPublication } from './web-map-contract.js';
+import { drawVector, makeVectorReader, vectorStyle } from './web-map-vector.js';
 type TileJson = {
   tiles: string[];
   vector_layers?: { id: string }[];
@@ -21,9 +22,10 @@ class ReadError extends Error {
   constructor(readonly status: number) { super(`HTTP ${status}`); }
 }
 
-async function readJson<T>(url: string, token?: string): Promise<T> {
+async function readJson<T>(url: string, token?: string, signal?: AbortSignal): Promise<T> {
+  const timeout = AbortSignal.timeout(10_000);
   const response = await fetch(url, { headers: readHeaders(token), credentials: 'omit', redirect: 'error',
-    signal: AbortSignal.timeout(10_000) });
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
   if (!response.ok) throw new ReadError(response.status);
   return response.json();
 }
@@ -199,6 +201,7 @@ async function openMap() {
   }
   const moduleUrl = new URL('maplibre-gl.mjs', import.meta.url).href;
   const maplibre: typeof import('maplibre-gl') = await import(moduleUrl);
+  const detail = document.querySelector<HTMLElement>('#gis-map-detail') ?? document.createElement('aside');
   async function loadPublication(id: string, token?: string) {
     try {
       const publication = await readJson<WebMapPublication>(
@@ -321,7 +324,11 @@ async function openMap() {
     const token = anonymous ? undefined : access?.token;
     showStatus('Загрузка карты…');
     try {
-      const style = await styleFor(publication, token);
+      const read = <T>(path: string, signal?: AbortSignal) => readJson<T>(publicationResource(path, publication),
+        anonymous ? undefined : access?.token, signal);
+      const reader = publication.protocol === 'features' || publication.protocol === 'dggs'
+        ? await makeVectorReader(publication, read) : undefined;
+      const style = reader ? vectorStyle() : await styleFor(publication, token);
       if (currentView !== view) return;
       const current = new maplibre.Map({ container: 'gis-map', style, center, zoom,
         // The gateway is cross-origin for file:// so same-origin credentials omit cookies.
@@ -330,16 +337,19 @@ async function openMap() {
       });
       map = current;
       let failed = false;
-      current.on('error', ({ error }) => {
-        failed = true;
-        handleReadError(publication, currentView, error, recover);
-      });
-      current.once('idle', () => {
+      const completed = () => {
         if (currentView === view) {
           recover = true;
-          if (!failed) status.hidden = true;
+          if (reader || !failed) status.hidden = true;
         }
-      });
+      };
+      const fail = (error: unknown) => {
+        failed = true;
+        handleReadError(publication, currentView, error, recover);
+      };
+      current.on('error', ({ error }) => fail(error));
+      if (reader) drawVector(current, reader, detail, completed, fail);
+      else current.once('idle', completed);
     } catch (error) {
       handleReadError(publication, currentView, error, recover);
     }

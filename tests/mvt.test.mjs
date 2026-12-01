@@ -14,7 +14,7 @@ import { auth, register, signIn } from './access-client.mjs';
 import { connectMcp, connectModernMcp } from './mcp-client.mjs';
 import { startMcpAuthorization } from '../dist/mcp-oauth-client.js';
 import { mapLibreBrowserOptions, renderMapLibre } from './maplibre-browser.mjs';
-import { inspectLocalWebMap } from './local-web-map-browser.mjs';
+import { inspectLocalWebMap, localMapActions } from './local-web-map-browser.mjs';
 import { renderMvt } from './mvt-browser.mjs';
 import { solidPng, writeMbtiles } from './raster-tile-fixtures.mjs';
 
@@ -716,7 +716,7 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
                 return state.ready;
               }, () => `${stage}: the local map did not finish drawing. ${JSON.stringify({ state, responses: tab.responses })}`);
             };
-            const click = (tab, selector) => tab.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+            const { begin, choose, click, sameCode, signInBrowser } = localMapActions(findTab);
             const options = async (tab, expected) => {
               let actual;
               await until(async () => {
@@ -724,40 +724,6 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
                 return actual?.join(',') === expected.join(',');
               }, () => 'The local map did not update its accessible publications. ' +
                 JSON.stringify({ expected, actual, responses: tab.responses.slice(-25) }));
-            };
-            const begin = async (tab) => {
-              await tab.focus();
-              await until(() => tab.evaluate('Boolean(document.querySelector("#gis-access-request"))'),
-                () => 'The map did not offer to request access.');
-              await click(tab, '#gis-access-request');
-              const info = await until(async () => {
-                const code = await tab.evaluate('document.querySelector("#gis-access-code")?.textContent');
-                const url = await tab.evaluate('document.querySelector("#gis-access-link")?.href');
-                return code && url && { code, url };
-              }, () => 'The map did not publish its confirmation code.');
-              return { ...info, site: await findTab(info.url) };
-            };
-            const signInBrowser = async (site, address) => {
-              const login = 'form[action="/api/auth/sign-in/email"]';
-              await until(() => site.evaluate(`Boolean(document.querySelector('${login}'))`),
-                () => 'The confirmation site did not ask for login.');
-              await site.evaluate(`(() => {
-                const form = document.querySelector('${login}');
-                form.elements.namedItem('email').value = ${JSON.stringify(address)};
-                form.elements.namedItem('password').value = ${JSON.stringify(password)};
-                form.requestSubmit();
-              })()`);
-            };
-            const sameCode = (request) => until(() => request.site.evaluate(
-              `document.querySelector('#gis-approval-code')?.textContent === ${JSON.stringify(request.code)}`),
-            () => 'The map and GIS Platform showed different confirmation codes.');
-            const choose = async (tab, id) => {
-              await tab.focus();
-              await tab.evaluate(`(() => {
-                const select = document.querySelector('#gis-map-publication');
-                select.value = ${JSON.stringify(id)};
-                select.dispatchEvent(new Event('change'));
-              })()`);
             };
             const select = async (tab, id) => {
               await choose(tab, id);
@@ -767,7 +733,7 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
             await ready(tab, 'The first map');
             await options(tab, ['observations']);
             const first = await begin(tab);
-            await signInBrowser(first.site, reader);
+            await signInBrowser(first.site, reader, password);
             await sameCode(first);
             assert.deepEqual(await first.site.evaluate(
               'Array.from(document.querySelectorAll("main li"), (item) => item.textContent)'),
@@ -826,7 +792,7 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
             const forwarded = await openMap(context);
             await ready(forwarded, 'The forwarded map');
             const recipient = await begin(forwarded);
-            await signInBrowser(recipient.site, guest);
+            await signInBrowser(recipient.site, guest, password);
             await sameCode(recipient);
             assert.deepEqual(await recipient.site.evaluate(
               'Array.from(document.querySelectorAll("main li"), (item) => item.textContent)'), ['Registered observations']);
@@ -890,7 +856,7 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
               if (document.querySelector('#gis-approval-code')) return 'signed-in';
               if (document.querySelector('form[action="/api/auth/sign-in/email"]')) return 'sign-in';
             })()`), () => 'The reopened map did not show a login or confirmation.');
-            if (session === 'sign-in') await signInBrowser(last.site, guest);
+            if (session === 'sign-in') await signInBrowser(last.site, guest, password);
             await sameCode(last);
             await click(last.site, 'button[value="allow"]');
             await options(reopened, ['observations', 'observations-copy']);
