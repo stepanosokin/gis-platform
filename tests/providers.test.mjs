@@ -115,7 +115,18 @@ async function watchToolChanges(t, modern) {
 test('an applied provider adapter adds the same read operation to both MCP versions', async (t) => {
   const original = await readFile(file, 'utf8');
   const before = (await cli('status')).data.currentVersion;
-  t.after(() => writeFile(file, original));
+  t.after(async () => {
+    try {
+      if ((await cli('status')).data.currentVersion !== before) {
+        const rollback = await cli('config', 'plan', '--rollback-to', before);
+        assert.equal(rollback.code, 'OK', rollback.data.message);
+        const applied = await cli('config', 'apply', rollback.data.planId);
+        assert.equal(applied.code, 'OK', applied.data.message);
+      }
+    } finally {
+      await writeFile(file, original);
+    }
+  });
   const config = parse(original);
   const email = 'adapter-reader@example.test';
   const password = 'test-adapter-passphrase-66';
@@ -127,6 +138,8 @@ test('an applied provider adapter adds the same read operation to both MCP versi
   for (const key of ['secret_file', 'postgres_password_file']) {
     await writeFile(join(dirname(file), config.auth[key]), randomBytes(32).toString('hex'), { mode: 0o600 });
   }
+  // Set up the access services before opening the SSE streams.
+  const baseline = await applyConfig(config);
   const clients = [await connectMcp(gateway), connectModernMcp(gateway)];
   const name = 'preview_collection';
   const initialized = JSON.parse(await responseMessage(await mcpInitialize(gateway))).result;
@@ -267,7 +280,7 @@ test('an applied provider adapter adds the same read operation to both MCP versi
     const stale = JSON.parse(await read(mcp, 'preview', 1, 'text'));
     assert.ok(stale.error || stale.result?.isError);
   }
-  for (const target of [schema.planId, before]) {
+  for (const target of [schema.planId, baseline.planId]) {
     const rollback = await cli('config', 'plan', '--rollback-to', target);
     assert.equal(rollback.code, 'OK', rollback.data.message);
     const applied = await cli('config', 'apply', rollback.data.planId);
@@ -275,7 +288,7 @@ test('an applied provider adapter adds the same read operation to both MCP versi
     await nextChange();
     for (const mcp of clients) {
       const list = await tools(mcp);
-      assert.equal(list.length, target === before ? 0 : 1);
+      assert.equal(list.length, target === baseline.planId ? 0 : 1);
       if (list.length) assert.equal(list[0].inputSchema.properties.limit.maximum, 2);
     }
   }

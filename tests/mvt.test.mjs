@@ -211,8 +211,9 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
   for (const path of ['/mvt', '/mvt/health', '/mvt/catalog', '/mvt/unlisted', '/mvt/unlisted/1/1/0',
     '/mvt/observations,observations-copy', '/mvt/observations%2Cobservations-copy/1/1/0',
     '/mvt/observations/1/1/0/extra', '/mvt/observations/1/1/0.png']) {
-    const response = await fetch(gateway + path);
+    const response = await fetch(gateway + path, { headers: { Connection: 'close' } });
     assert.equal(response.status, 404, path);
+    await response.body?.cancel();
   }
   const id = martinContainer();
   assert.ok(id);
@@ -796,7 +797,9 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
     }
     let status;
     for (let attempt = 0; attempt < 45; attempt++) {
-      const response = await fetch(gateway + tile, { signal: AbortSignal.timeout(5000) });
+      const response = await fetch(gateway + tile, {
+        headers: { Connection: 'close' }, signal: AbortSignal.timeout(5000),
+      });
       status = response.status;
       await response.body?.cancel();
       if (status === 200) break;
@@ -820,7 +823,7 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
     const control = '/pygeoapi/features/collections/control?f=json';
     const response = await request(control).catch(async (error) => {
       // Docker Desktop can reset the first connection after replacing Caddy.
-      if (error.cause?.code !== 'ECONNRESET') throw error;
+      if (!['ECONNRESET', 'UND_ERR_SOCKET'].includes(error.cause?.code)) throw error;
       await setTimeout(100);
       return request(control);
     });

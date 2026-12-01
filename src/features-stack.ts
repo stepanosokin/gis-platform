@@ -1802,6 +1802,8 @@ export async function startFeaturesStack(revision: Revision, confirmed?: Revisio
   const optionalServices = [...confirmedMartin].map((id) => serviceName(config, id));
   const requiredServices = (await stackServices(config, revisionDirectory)).filter((service) => !optionalServices.includes(service));
   const live = requiredServices.includes('mcp');
+  const keepMcp = live && confirmed?.gatewayRevision !== undefined &&
+    confirmed.gatewayRevision === revision.gatewayRevision && await hasMcp(confirmed.directory);
   if (live) {
     const files = await gatewayTlsFiles(config, revisionDirectory, tlsFingerprint !== undefined);
     await selectGatewayRuntime(config, revisionDirectory, files?.archived ?? false);
@@ -1824,9 +1826,15 @@ export async function startFeaturesStack(revision: Revision, confirmed?: Revisio
   if (optionalServices.length) {
     await compose(config, revisionDirectory, 'up', '-d', '--no-deps', '--remove-orphans', ...optionalServices);
   }
-  if (requiredServices.length) {
+  const servicesToStart = keepMcp ? requiredServices.filter((service) => service !== 'mcp') : requiredServices;
+  if (servicesToStart.length) {
     await compose(config, revisionDirectory, 'up', '-d', '--remove-orphans',
-      '--wait', '--wait-timeout', '65', ...(config.auth || config.providers || requiredServices.includes('mcp') ? ['--build'] : []), ...requiredServices);
+      '--wait', '--wait-timeout', '65', ...(config.auth || config.providers || servicesToStart.includes('mcp') ? ['--build'] : []), ...servicesToStart);
+  }
+  if (keepMcp) {
+    // The running process reads the shared runtime files and holds the open MCP streams.
+    await compose(config, revisionDirectory, 'up', '-d', '--no-deps', '--no-recreate',
+      '--wait', '--wait-timeout', '65', 'mcp');
   }
 
   const collections = publicationEntries(config).map(([id, publication]) => ({
