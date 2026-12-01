@@ -8,11 +8,13 @@ import { dirname, join } from 'node:path';
 import { json } from 'node:stream/consumers';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
+import express from 'express';
 import { parse, stringify } from 'yaml';
 import { auth, cookieFrom, emailLink, register, request, session, signIn } from './access-client.mjs';
 import { connectMcp, connectModernMcp, mcpRequest, mcpVersion, modernMcpRequest, responseMessage } from './mcp-client.mjs';
 import { McpOAuthReauthorizationError, McpOAuthUnavailableError, openMcpOAuthSession,
   startMcpAuthorization } from '../dist/mcp-oauth-client.js';
+import { mountMcpAuthorization } from '../dist/mcp-oauth.js';
 
 const gateway = process.env.GIS_TEST_PUBLIC_URL;
 const privateCollection = '/pygeoapi/features/collections/private-places';
@@ -20,6 +22,8 @@ const items = `${privateCollection}/items/central?f=json`;
 const publicItems = '/pygeoapi/features/collections/places/items/central?f=json';
 const password = 'private-password-16';
 const callback = 'http://127.0.0.1:8765/callback';
+const codexMetadata = 'https://chatgpt.com/oauth/codex/client.json';
+const openCodeMetadata = 'https://opencode.ai/oauth/opencode/client.json';
 
 test('MCP OAuth advertises the deployed issuer and exact resource through the public gateway', async () => {
   const resourceResponse = await request('/.well-known/oauth-protected-resource/mcp');
@@ -37,6 +41,7 @@ test('MCP OAuth advertises the deployed issuer and exact resource through the pu
   assert.deepEqual(metadata.grant_types_supported, ['authorization_code', 'refresh_token']);
   assert.deepEqual(metadata.code_challenge_methods_supported, ['S256']);
   assert.equal(metadata.authorization_response_iss_parameter_supported, true);
+  assert.equal(metadata.client_id_metadata_document_supported, true);
   assert.equal((await request('/internal/mcp/identity')).status, 404);
 });
 
@@ -177,6 +182,115 @@ async function assertMcpStatus(token, status, publication) {
     }
   }
 }
+
+test('MCP OAuth validates the identity and callback policy in each CIMD document', async (t) => {
+  const app = express();
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const resource = `${origin}/mcp`;
+  mountMcpAuthorization(app, undefined, { resource, secret: 'unused', registrationEnabled: false, revocation: false,
+    readSession: async () => undefined,
+  });
+  const fetchHttp = globalThis.fetch;
+  const metadata = (id, redirects) => ({ client_id: id, client_name: 'Local test client',
+    token_endpoint_auth_method: 'none', redirect_uris: redirects });
+  const load = t.mock.method(globalThis, 'fetch', async (id) => Response.json(id === codexMetadata
+    ? metadata(codexMetadata, ['http://127.0.0.1/callback', 'http://localhost/callback'])
+    : metadata(codexMetadata, ['http://127.0.0.1/mcp/oauth/callback']),
+  { headers: { 'Cache-Control': 'max-age=300' } }));
+  async function check(id, redirect, status, title) {
+    const url = new URL('/account/oauth/authorize', origin);
+    url.search = new URLSearchParams({ client_id: id, redirect_uri: redirect, response_type: 'code', resource,
+      code_challenge_method: 'S256', code_challenge: 'A'.repeat(43) });
+    const response = await fetchHttp(url, { redirect: 'manual' });
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get('Location'), null);
+    assert.ok((await response.text()).includes(title));
+  }
+  await check('https://example.test/unknown', callback, 400, 'Invalid OAuth client or callback');
+  assert.equal(load.mock.callCount(), 0);
+  await check(codexMetadata, callback, 200, 'Sign in to authorize MCP');
+  await check(codexMetadata, 'http://localhost:55002/callback', 200, 'Sign in to authorize MCP');
+  await check(codexMetadata, 'http://127.0.0.1:55003/mcp/oauth/callback', 400, 'Invalid OAuth client or callback');
+  assert.equal(load.mock.callCount(), 1);
+  await check(openCodeMetadata, 'http://127.0.0.1:55003/mcp/oauth/callback', 503, 'MCP client metadata is unavailable');
+  load.mock.mockImplementation(async () => Response.json(metadata(openCodeMetadata, ['http://127.0.0.1/mcp/oauth/callback'])));
+  await check(openCodeMetadata, 'http://127.0.0.1:55003/mcp/oauth/callback', 200, 'Sign in to authorize MCP');
+});
+
+test('MCP OAuth accepts documented callback ports and binds grants to the CIMD client', {
+  skip: process.env.GIS_TEST_MCP_CIMD === '1' ? false : 'Set GIS_TEST_MCP_CIMD=1 to fetch the official client metadata.',
+}, async () => {
+  const email = 'mcp-cimd@example.test';
+  await register(email, password);
+  const cookie = await signIn(email, password);
+  const resource = `${gateway}/mcp`;
+  const verifier = randomBytes(32).toString('base64url');
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  for (const [clientId, otherClient, redirect] of [
+    [codexMetadata, openCodeMetadata, 'http://127.0.0.1:51839/callback'],
+    [openCodeMetadata, codexMetadata, 'http://127.0.0.1:61927/callback'],
+    [openCodeMetadata, codexMetadata, 'http://localhost:53805/callback'],
+  ]) {
+    const url = new URL('/account/oauth/authorize', gateway);
+    url.search = new URLSearchParams({ client_id: clientId, redirect_uri: redirect, response_type: 'code',
+      resource, code_challenge_method: 'S256', code_challenge: challenge, state: 'cimd-flow' });
+    const begin = await request(url);
+    assert.equal(begin.status, 200);
+    assert.match(await begin.text(), /Sign in to authorize MCP/);
+    for (const [client_id, redirect_uri] of [
+      [clientId, 'http://127.0.0.1:51839/unknown'],
+      [clientId, 'http://127.0.0.1:51839/callback#fragment'],
+      [clientId, 'https://example.test/callback'],
+      ['https://example.test/client.json', redirect],
+    ]) {
+      const invalid = await authorizeMcp(url, cookie, { client_id, redirect_uri });
+      assert.equal(invalid.status, 400);
+      assert.equal(invalid.headers.get('Location'), null);
+      await invalid.body?.cancel();
+    }
+    const consent = await request(url, { headers: { Cookie: cookie } });
+    assert.equal(consent.status, 200);
+    assert.ok(consent.headers.get('Content-Security-Policy').includes(`form-action 'self' ${new URL(redirect).origin};`));
+    await consent.body?.cancel();
+    const accepted = await authorizeMcp(url, cookie);
+    assert.equal(accepted.status, 303);
+    const returned = new URL(accepted.headers.get('Location'));
+    assert.equal(`${returned.origin}${returned.pathname}`, redirect);
+    assert.equal(returned.searchParams.get('iss'), gateway);
+    assert.equal(returned.searchParams.get('state'), 'cimd-flow');
+    const code = returned.searchParams.get('code');
+    assert.ok(code);
+    const exchange = (overrides = {}) => request('/api/auth/oauth/token', { method: 'POST', body: new URLSearchParams({
+      grant_type: 'authorization_code', client_id: clientId, redirect_uri: redirect, resource, code,
+      code_verifier: verifier, ...overrides,
+    }) });
+    for (const overrides of [{ client_id: otherClient }, { redirect_uri: redirect.replace(/:\d+\//, ':56019/') }]) {
+      const invalid = await exchange(overrides);
+      assert.equal(invalid.status, 400);
+      assert.equal((await invalid.json()).error, 'invalid_grant');
+    }
+    const valid = await exchange();
+    assert.equal(valid.status, 200);
+    const pair = await valid.json();
+    await assertMcpStatus(pair.access_token, 200);
+    const wrongRefresh = await refreshMcp(pair.refresh_token, { client_id: otherClient });
+    assert.equal(wrongRefresh.status, 400);
+    assert.equal((await wrongRefresh.json()).error, 'invalid_grant');
+    const rightRefresh = await refreshMcp(pair.refresh_token, { client_id: clientId });
+    assert.equal(rightRefresh.status, 200);
+    const renewed = await rightRefresh.json();
+    const revoke = (id) => request('/api/auth/oauth/revoke', { method: 'POST',
+      body: new URLSearchParams({ client_id: id, token: renewed.refresh_token }),
+    });
+    assert.equal((await revoke(otherClient)).status, 200);
+    await assertMcpStatus(renewed.access_token, 200);
+    assert.equal((await revoke(clientId)).status, 200);
+    await assertMcpStatus(renewed.access_token, 401);
+  }
+});
 
 test('MCP OAuth rotates the pair and revokes the grant when a spent refresh token is presented', async () => {
   const initial = await mcpGrant('mcp-rotate@example.test');

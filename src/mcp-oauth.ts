@@ -2,17 +2,13 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import express, { type Express, type Request, type Response } from 'express';
 import type { Pool } from 'pg';
 import { accountPagePolicy, loginForm, page } from './account-pages.js';
-import { mcpAuthorizationMetadata, mcpAuthorizePath, mcpBearerToken, mcpIdentityPath, mcpLocalClient,
+import { mcpAuthorizationMetadata, mcpAuthorizePath, mcpBearerToken, mcpIdentityPath,
   mcpOpaqueSecretPattern, mcpProtectedResource, mcpReadScope, mcpRevokePath, mcpTokenPath } from './mcp-auth-contract.js';
+import { createMcpClientMetadata, isMcpClientId } from './mcp-client-metadata.js';
 import { issueMcpCode, mcpSecretHash, readMcpToken, redeemMcpCode, revokeMcpGrant, rotateMcpTokens } from './mcp-oauth-store.js';
 import { escapeHtml } from './platform-landing.js';
 
 const field = (value: unknown) => typeof value === 'string' ? value : '';
-
-function loopbackRedirect(uri: string) {
-  if (!/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/callback$/.test(uri)) return false;
-  return URL.canParse(uri) && Number(new URL(uri).port || 80) > 1023;
-}
 
 function createIdentity(secret: string, id: string) {
   const payload = `${id}.${Date.now() + 30_000}`;
@@ -52,6 +48,7 @@ interface AuthorizationSettings {
 export function mountMcpAuthorization(app: Express, pool: Pool, settings: AuthorizationSettings) {
   const { resource, secret } = settings;
   const { origin } = new URL(resource);
+  const clients = createMcpClientMetadata();
   const mcpPage = (title: string, body: string, script = false) =>
     page(title, body, script, settings.featuresRoot, settings.registrationEnabled);
   const metadata = {
@@ -68,6 +65,7 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
     token_endpoint_auth_methods_supported: ['none'],
     code_challenge_methods_supported: ['S256'],
     authorization_response_iss_parameter_supported: true,
+    client_id_metadata_document_supported: true,
     scopes_supported: [mcpReadScope],
   };
   app.get(mcpAuthorizationMetadata, (_req, res) => res.json(metadata));
@@ -80,8 +78,12 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
     const input = req.method === 'POST' ? req.body : req.query;
     const clientId = field(input?.client_id);
     const redirect = field(input?.redirect_uri);
-    if (clientId !== mcpLocalClient || !loopbackRedirect(redirect)) {
-      return res.status(400).send(mcpPage('Invalid OAuth client or callback', '<p>Start again in your MCP client.</p>'));
+    try {
+      if (!await clients.allowsRedirect(clientId, redirect)) {
+        return res.status(400).send(mcpPage('Invalid OAuth client or callback', '<p>Start again in your MCP client.</p>'));
+      }
+    } catch {
+      return res.status(503).send(mcpPage('MCP client metadata is unavailable', '<p>Start again in your MCP client later.</p>'));
     }
     const state = field(input?.state);
     const finish = (result: Record<string, string>) => res.redirect(303, authorizationRedirect(redirect, origin, state, result));
@@ -131,28 +133,29 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
       return error('unsupported_grant_type');
     }
     if (input.resource !== resource) return error('invalid_target');
-    if (input.client_id !== mcpLocalClient) return error('invalid_client');
+    const clientId = field(input.client_id);
+    if (!isMcpClientId(clientId)) return error('invalid_client');
     if (input.scope !== undefined && input.scope !== mcpReadScope) return error('invalid_scope');
     const pair = input.grant_type === 'refresh_token'
-      ? await refresh(input.refresh_token)
-      : await exchange(input);
+      ? await refresh(input.refresh_token, clientId)
+      : await exchange(input, clientId);
     if (!pair) return error('invalid_grant');
     res.set('Pragma', 'no-cache').json({ ...pair, scope: mcpReadScope });
   });
 
-  async function refresh(token: unknown) {
+  async function refresh(token: unknown, clientId: string) {
     const value = field(token);
-    return mcpOpaqueSecretPattern.test(value) ? rotateMcpTokens(pool, value, mcpLocalClient, resource) : null;
+    return mcpOpaqueSecretPattern.test(value) ? rotateMcpTokens(pool, value, clientId, resource) : null;
   }
 
-  async function exchange(input: Record<string, unknown>) {
+  async function exchange(input: Record<string, unknown>, clientId: string) {
     const code = field(input.code);
     const verifier = field(input.code_verifier);
     const redirect = field(input.redirect_uri);
-    if (!mcpOpaqueSecretPattern.test(code) || !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || !loopbackRedirect(redirect)) {
+    if (!mcpOpaqueSecretPattern.test(code) || !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || !redirect) {
       return null;
     }
-    return redeemMcpCode(pool, code, { clientId: mcpLocalClient, resource, redirect, challenge: mcpSecretHash(verifier) });
+    return redeemMcpCode(pool, code, { clientId, resource, redirect, challenge: mcpSecretHash(verifier) });
   }
 
   if (settings.revocation) app.post(mcpRevokePath, form, async (req, res) => {
@@ -160,8 +163,9 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
     if (!req.is('application/x-www-form-urlencoded') || typeof input?.token !== 'string' || !input.token) {
       return res.status(400).json({ error: 'invalid_request' });
     }
-    if (input.client_id !== mcpLocalClient) return res.status(400).json({ error: 'invalid_client' });
-    if (mcpOpaqueSecretPattern.test(input.token)) await revokeMcpGrant(pool, input.token, mcpLocalClient, resource);
+    const clientId = field(input.client_id);
+    if (!isMcpClientId(clientId)) return res.status(400).json({ error: 'invalid_client' });
+    if (mcpOpaqueSecretPattern.test(input.token)) await revokeMcpGrant(pool, input.token, clientId, resource);
     res.status(200).end();
   });
 
