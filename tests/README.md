@@ -319,15 +319,9 @@ Compose может пересоздать Caddy при `config apply`. Когд�
 
 Сценарий MVT создаёт временную БД, которой управляет тест, и отдельный проект Compose. HTTP-проверка декодирует тайлы, сверяет версию слоя MVT, положение точки, режим чтения подключения и видимость изменений в ранее пустом тайле.
 
-Для браузерной проверки укажите `GIS_TEST_CHROME` с путём к Chrome или Chromium и `GIS_TEST_MAPLIBRE_DIST` с путём к каталогу `dist` сборки MapLibre GL JS 6.19.0. Подготовьте сборку командами из корня репозитория.
+Для браузерной проверки укажите `GIS_TEST_CHROME` с путём к Chrome или Chromium. После `npm ci` задайте в `GIS_TEST_MAPLIBRE_DIST` путь к `node_modules/maplibre-gl/dist` и запустите `npm test -- --mvt` или полный `npm test`. В браузерном сценарии с Bearer-токеном тест запускает Chrome с временным профилем и проверяет отрисованную точку после запросов к TileJSON и тайлам с другого origin. После изменения свойства точки и COMMIT тест повторяет запросы к тому же источнику в том же браузере. Оба результата сохраняются в `mvt-browser.json`.
 
-```sh
-mkdir -p test_results/maplibre-6.19.0
-npm pack maplibre-gl@6.19.0 --pack-destination test_results/maplibre-6.19.0
-tar -xf test_results/maplibre-6.19.0/maplibre-gl-6.19.0.tgz -C test_results/maplibre-6.19.0 package/dist
-```
-
-Укажите `test_results/maplibre-6.19.0/package/dist` в `GIS_TEST_MAPLIBRE_DIST` и запустите `npm test -- --mvt` или полный `npm test`. Тест запускает скрытый браузер с временным профилем и проверяет отрисованную точку после запросов к TileJSON и тайлам с другого origin. Запросы используют Bearer-токен тестового пользователя. После изменения свойства точки и COMMIT тест повторяет запросы к тому же источнику в том же браузере. Оба результата сохраняются в `mvt-browser.json`.
+Для [#76](https://github.com/stepanosokin/gis-platform/issues/76) выбран средний уровень. `npm run typecheck` проверяет типы, `npm test -- --mcp` проверяет протокол MCP, а `npm test -- --mvt` с Chrome получает HTML через MCP и открывает его напрямую по `file://`. Для этого сценария Chrome получает MapLibre GL JS, скрипт worker и ресурсы публикации от Caddy. Сценарий проверяет цвет изображения на снимке и HTTP-ответы. Ищите исходный HTML, снимок PNG, результат и журнал Chrome по префиксу `public-web-map` в каталоге прогона.
 
 Если `GIS_TEST_CHROME` не задан, отчёт помечает браузерные сценарии MVT и растровых архивов как пропущенные. Проверки CLI и HTTP выполняются.
 
