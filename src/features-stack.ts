@@ -24,7 +24,9 @@ import { healthUrl, publicationChecks, publicationHealth } from './publication-h
 import { GatewayTlsError, gatewayTlsFiles, gatewayTlsProbe, inspectGatewayTls } from './gateway-tls.js';
 import { caddyRevisionRoot, caddyRoot, caddyRuntimeDirectory, gatewayAdminSocket, gatewayRuntimeConfig, gatewayStateDirectory, liveGatewayFile,
   mcpRuntimeDirectory, prepareLiveGateway, selectGatewayRuntime } from './gateway-runtime.js';
-import { hasMcp, mcpLoopbackBinds, mcpPublications, mcpReadPort, mcpUrl, publicationOperationPath, type McpConfiguration } from './mcp-config.js';
+import { hasMcp, mcpLoopbackBinds, mcpPublications, mcpReadPort, mcpUrl, publicationOperationPath,
+  type McpConfiguration } from './mcp-config.js';
+import { webMapAssets, webMapPath } from './web-map-contract.js';
 import { mcpAuthorizationMetadata, mcpAuthorizePath, mcpIdentityHeader, mcpProtectedResource,
   mcpRevokePath, mcpTokenPath } from './mcp-auth-contract.js';
 import { builtInProviderId, builtInProviderRoot, hasGeoJson, hasProtocolMetadata, managedProviderRuns, needsMetadataService, pinnedImage,
@@ -326,6 +328,22 @@ ${staticPage('home', '/', 'platform-landing.html')}`;
 		}
 	}
 ` : '';
+  const webMapPathMatch = 'path ' + [...webMapAssets.map((asset) => webMapPath + '/' + asset),
+    webMapPath + '/publications/*'].join(' ');
+  const webMap = mcpHost ? `${corsRoutes('webMapCors', webMapPathMatch,
+    [new URL(config.publicUrl).origin, 'null'])}
+	@webMap {
+		method GET HEAD
+		${webMapPathMatch}${mcpHost}
+	}
+	handle @webMap {
+		reverse_proxy mcp:3000 {
+			import gis_public_headers
+			header_up -Cookie
+			header_up -Authorization
+		}
+	}
+` : '';
   const oauth = config.auth && mcpHost ? `
 	@mcpOAuth {
 		path ${mcpAuthorizationMetadata} ${mcpProtectedResource} ${mcpAuthorizePath} ${mcpTokenPath} ${mcpRevokePath}${mcpHost}
@@ -341,13 +359,13 @@ ${staticPage('home', '/', 'platform-landing.html')}`;
 	}
 ` : '';
   const managed = config.providers && managedGatewayRoutes(config, collectionRoute, featuresHtmlPolicy);
-  const routes = managed ? `${mcp}${oauth}${home}${accounts}${instancePage}\n${managed.routes}
+  const routes = managed ? `${mcp}${webMap}${oauth}${home}${accounts}${instancePage}\n${managed.routes}
 	handle {
 		header Cache-Control no-store
 		respond 404
 	}
 ` : `
-${mcp}${oauth}${home}${accounts}
+${mcp}${webMap}${oauth}${home}${accounts}
 ${metadataRoutes}
 ${config.auth ? publicationRoutes(protectedIds, false) + publicationRoutes(publicIds, true) : ''}
 	@features {
@@ -531,6 +549,7 @@ function managedGatewayRoutes(config: FeaturesConfig,
   const fallback: string[] = [];
   const publications = publicationEntries(config);
   const origins = [...new Set([new URL(config.publicUrl).origin, ...config.cors?.allowed_origins ?? []])];
+  const fileMapOrigins = mcpUrl(config) ? [...origins, 'null'] : origins;
   const metadataFallback = config.auth && publications.every(([, publication]) => publication.access === 'public');
   for (const [root, route] of providerRoutes(config)) {
     const { protocol, ids, nested } = route;
@@ -645,11 +664,14 @@ function managedGatewayRoutes(config: FeaturesConfig,
 	}
 `);
       }
-      if (mvt && providerEntries.length) {
-        const paths = [collectionRoute(providerEntries.map(([key]) => key), 'mvt')];
-        const styled = providerEntries.filter(([, entry]) => entry.maplibre).map(([key]) => key);
+      if (mvt) for (const anonymous of [true, false]) {
+        const scopedEntries = providerEntries.filter(([, entry]) => (entry.access === 'public') === anonymous);
+        if (!scopedEntries.length) continue;
+        const paths = [collectionRoute(scopedEntries.map(([key]) => key), 'mvt')];
+        const styled = scopedEntries.filter(([, entry]) => entry.maplibre).map(([key]) => key);
         if (styled.length) paths.push(`(?:${styled.join('|')})/${mapLibreAssetRoute}`);
-        routes.push(corsRoutes(`cors${routes.length}`, `path_regexp ^${root}/(?:${paths.join('|')})$`, origins));
+        routes.push(corsRoutes(`cors${routes.length}`, `path_regexp ^${root}/(?:${paths.join('|')})$`,
+          anonymous ? fileMapOrigins : origins));
       }
       function addPublicationRoute(anonymous: boolean, upstream: string, match: (name: string) => string,
         recovery = upstream) {
@@ -927,6 +949,7 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
       featureResources: true,
       tilesRead: true,
       mvtRead: true,
+      webMaps: true,
       dggsRead: true,
       ...(config.auth && { oauthResource: mcpResource }),
     };

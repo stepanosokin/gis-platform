@@ -14,6 +14,7 @@ import { auth, register, signIn } from './access-client.mjs';
 import { connectMcp, connectModernMcp } from './mcp-client.mjs';
 import { startMcpAuthorization } from '../dist/mcp-oauth-client.js';
 import { mapLibreBrowserOptions, renderMapLibre } from './maplibre-browser.mjs';
+import { inspectLocalWebMap } from './local-web-map-browser.mjs';
 import { renderMvt } from './mvt-browser.mjs';
 import { solidPng, writeMbtiles } from './raster-tile-fixtures.mjs';
 
@@ -219,6 +220,38 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
   assert.ok(id);
   assert.deepEqual(JSON.parse(docker('inspect', '--format', '{{json .HostConfig.PortBindings}}', id)) ?? {}, {});
 
+  await t.test('MCP returns the official web map template without credentials', async (t) => {
+    const client = connectModernMcp(gateway, undefined, 30_000);
+    const listing = await client('tools/list');
+    assert.ok(listing.tools.some(({ name }) => name === 'get_web_map_template'));
+    const call = (publication_ids) => client('tools/call', { name: 'get_web_map_template',
+      arguments: { publication_ids, center: [1, 1], zoom: 5 } });
+    const { isError, content } = await call(['observations']);
+    assert.notEqual(isError, true);
+    assert.equal(content[0].type, 'text');
+    const html = content[0].text;
+    assert.match(html, /^<!doctype html>/i);
+    const description = JSON.parse(html.match(/<script type="application\/json" id="gis-web-map">([^<]+)<\/script>/)[1]);
+    assert.deepEqual(description, { version: 1, gateway, publication_ids: ['observations'], center: [1, 1], zoom: 5 });
+    assert.ok(html.includes(`src="${gateway}/mcp/web-map/v1/map.js"`));
+    assert.doesNotMatch(html, /authorization|bearer|token/i);
+    const legacy = await connectMcp(gateway, undefined, 30_000);
+    const legacyTemplate = await legacy('tools/call', { name: 'get_web_map_template',
+      arguments: { publication_ids: ['observations'], center: [1, 1], zoom: 5 } });
+    assert.equal(legacyTemplate.content[0].text, html);
+    const forbidden = await call(['observations-copy']);
+    assert.equal(forbidden.isError, true);
+    await t.test('Chrome renders the public layer without a configured style', mapLibreBrowserOptions, async () => {
+      const evidence = await inspectLocalWebMap({ html, gateway, results: dirname(filename),
+        name: 'public-web-map-default-style', color: [24, 122, 128] });
+      assert.equal(evidence.protocol, 'file:');
+      assert.equal(evidence.rendered, true, 'the point appears with the standard style');
+      const origins = new Set(evidence.responses.map(({ path }) => path));
+      assert.ok(origins.has('/mvt/observations'));
+      assert.ok(!origins.has('/mvt/observations/style.json'));
+    });
+  });
+
   await t.test('MCP returns canonical Martin TileJSON and addresses XYZ tiles on both versions', async () => {
     const clients = [await connectMcp(gateway, undefined, 30_000), connectModernMcp(gateway, undefined, 30_000)];
     const url = gateway + '/mvt/observations';
@@ -413,6 +446,36 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
           'reference.geojson': 'reference.geojson', 'fonts/Test Sans,Test Fallback/0-255.pbf': 'test-glyphs.pbf' },
       } },
     } };
+    await t.test('Chrome renders the official public web map from file and loads its linked resources',
+      mapLibreBrowserOptions, async () => {
+        const publicStyle = { ...configured, publications: { ...configured.publications,
+          [id]: { ...configured.publications[id], access: 'public' } } };
+        await writeFile(filename, stringify(publicStyle));
+        cli('config', 'apply', cli('config', 'plan', filename).planId);
+        const client = connectModernMcp(gateway, undefined, 30_000);
+        const template = await client('tools/call', { name: 'get_web_map_template',
+          arguments: { publication_ids: [id], center: [1, 1], zoom: 5 } });
+        assert.notEqual(template.isError, true);
+        const evidence = await inspectLocalWebMap({ html: template.content[0].text, gateway,
+          results: dirname(filename), color: [220, 31, 71] });
+        assert.equal(evidence.protocol, 'file:');
+        assert.equal(evidence.rendered, true, 'the red sprite appears in the Chrome screenshot');
+        const loaded = evidence.responses.filter(({ status }) => status === 200).map(({ path }) => path);
+        for (const path of [root, root + '/style.json', root + '/resources/markers.png',
+          root + '/resources/markers.json', root + '/resources/reference.geojson',
+          root + '/resources/fonts/Test%20Sans,Test%20Fallback/0-255.pbf']) {
+          assert.ok(loaded.some((actual) => decodeURIComponent(actual) === decodeURIComponent(path)),
+            'Chrome fetched ' + path + ': ' + loaded.join(', '));
+        }
+        assert.ok(loaded.some((path) => /^\/mvt\/styled-observations\/\d+\/\d+\/\d+$/.test(path)));
+        const denied = await request('/mcp/web-map/v1/publications/observations-copy', 404, { headers: { Origin: 'null' } });
+        assert.equal(await denied.text(), '');
+        const allowed = await request(root, 204, preflight('null'));
+        assert.equal(allowed.headers.get('access-control-allow-origin'), 'null');
+        assert.equal(allowed.headers.has('access-control-allow-credentials'), false);
+        const protectedLayer = await request('/mvt/observations-copy', 404, preflight('null'));
+        assert.equal(protectedLayer.headers.has('access-control-allow-origin'), false);
+      });
     await writeFile(filename, stringify(configured));
     const styledPlan = cli('config', 'plan', filename);
     cli('config', 'apply', styledPlan.planId);

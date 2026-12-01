@@ -1,6 +1,7 @@
 import { Ajv, type ValidateFunction } from 'ajv';
 import type { JsonSchemaType, jsonSchemaValidator } from '@modelcontextprotocol/server';
 import type { Provider, Publication } from './config.js';
+import { webMapTemplateTool } from './web-map-contract.js';
 
 export interface McpAdapterOperation {
   name: string;
@@ -20,7 +21,8 @@ export interface McpAdapter {
 }
 
 const reserved = new Set(['list_publications', 'describe_publication', 'get_feature', 'query_features', 'get_map',
-  'describe_tileset', 'get_tile', 'get_tilejson', 'get_xyz_tile', 'get_zone_info', 'query_zones', 'get_zone_data']);
+  'describe_tileset', 'get_tile', 'get_tilejson', 'get_xyz_tile', 'get_zone_info', 'query_zones', 'get_zone_data',
+  webMapTemplateTool]);
 
 export function canonicalValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalValue);

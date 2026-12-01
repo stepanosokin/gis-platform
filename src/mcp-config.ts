@@ -85,6 +85,7 @@ export interface McpConfiguration {
   mvtRead?: true;
   dggsRead?: true;
   featureResources?: true;
+  webMaps?: true;
 }
 
 export async function hasMcp(directory: string) {

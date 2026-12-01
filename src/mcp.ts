@@ -11,8 +11,9 @@ import { registerMartinTools } from './mcp-martin.js';
 import { registerDggsTools } from './mcp-dggs.js';
 import { registerAdapterTools } from './mcp-adapter.js';
 import { mcpBearerToken, mcpIdentityPath, mcpProtectedResource, mcpReadScope } from './mcp-auth-contract.js';
-import { readRuntimeSettings, visiblePublications, type RuntimeSettings } from './mcp-runtime.js';
+import { readRuntimeSettings, visiblePublications, webMapTemplatePublications, type RuntimeSettings } from './mcp-runtime.js';
 import { legacyToolChangeStream, limitToolStreams, toolChanges, type ToolAudience } from './mcp-notifications.js';
+import { registerWebMapRoutes, registerWebMapTemplate } from './web-map.js';
 
 // Refuse to start without a readable deployment manifest.
 await readRuntimeSettings();
@@ -53,6 +54,8 @@ const handler = createMcpHandler(async ({ era, authInfo, requestInfo }) => {
   const proof = authInfo?.extra?.confirmation;
   const confirmation = typeof proof === 'string' ? proof : undefined;
   registerCatalogTools(server, visible, reading, confirmation);
+  const webMaps = webMapTemplatePublications(settings, visible);
+  if (webMaps.length) registerWebMapTemplate(server, webMaps, settings.origin);
   if (featureResourceAuthority) registerFeatureResources(server, features, featureResourceAuthority, confirmation);
   if (features.length) {
     registerFeaturesTool(server, features, confirmation, featureResourceAuthority);
@@ -159,5 +162,6 @@ const handleMcp = toNodeHandler({
 });
 
 app.all('/mcp', handleMcp);
+registerWebMapRoutes(app);
 
 app.listen(3000, '0.0.0.0');
