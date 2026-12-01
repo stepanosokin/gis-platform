@@ -237,6 +237,20 @@ docker run --rm --platform linux/amd64 --mount "type=bind,src=$script,dst=/probe
 
 При ручной диагностике проверьте готовность API по `/dggs-api/collections` и отправляйте `Accept: */*` в запросах к зонам. Без заголовка эти маршруты могут вернуть HTTP 406. При ошибке `Read-only file system` для TinyDB используйте временную копию JSON-конфигурации с правом записи. Снимки Parquet подключайте только для чтения.
 
+### Features и DGGS в локальном HTML
+
+Для [#79](https://github.com/stepanosokin/gis-platform/issues/79) выбран средний уровень. Обычный `npm test -- --dggs` проверяет API через HTTPS. Для сценария Chrome задайте [путь к браузеру и сборке MapLibre](#maplibre-gl-js) и запустите в PowerShell отдельный прогон через HTTP на loopback.
+
+```powershell
+$env:GIS_TEST_DGGS_LOOPBACK_HTTP = '1'
+npm test -- --dggs
+Remove-Item Env:GIS_TEST_DGGS_LOOPBACK_HTTP
+```
+
+Этот прогон проверяет один HTML со слоями Features и DGGS. Файлы `local-vector-map.json`, `local-vector-map.png` и `local-vector-map.log` находятся в каталоге прогона. При тайм-ауте сначала посмотрите, дошёл ли запрос до шлюза. На Windows локальный перехват HTTPS антивирусом может вернуть `499` до Caddy и проявиться в Chrome как `MissingAllowOriginHeader`. HTTP-сценарий проверяет CORS в браузере, а отдельный HTTPS-прогон проверяет API с тестовым сертификатом.
+
+Для нового браузерного сценария переиспользуйте `localMapActions`. Драйвер открывает форму подтверждения, сверяет код и выбирает публикацию. [Драйвер локальной карты](local-web-map-browser.mjs)
+
 ## Файловые источники Features и CRS
 
 Для #22 выбран полный уровень. Прогон создаёт GeoPackage, Shapefile в EPSG:3857 и GeoParquet с WKB в `test_results/`, применяет YAML во временном проекте Compose и обращается к Caddy по HTTP. Сценарии проверяют выбор слоя и ID, пагинацию, частичное пересечение bbox и пустой результат внутри отверстия полигона, временной отбор GeoParquet, сведения о фильтрах, отказ для отсутствующего sidecar и неизвестной CRS. Тесты проверяют координаты и порядок осей CRS84 и EPSG:4326, а также EPSG:3857, ESRI:102026, EPSG:5041 и дополнительно настроенной EPSG:32637.
