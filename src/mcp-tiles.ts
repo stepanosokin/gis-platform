@@ -4,8 +4,8 @@ import { describeTilesetTool, getTileTool } from './mcp-config.js';
 import { checkTile, tileResult } from './mcp-tile-read.js';
 import { publicationRequest, readPublicationJson, readWithinDeadline, type McpPublication } from './mcp-publication-read.js';
 import { matrixSet, maxTileMatrix, vectorTileType } from './tiles-profile.js';
+import { isMatrixDefinition, tilingSchemeRelation, xyzTileJsonTemplate } from './ogc-tiles-contract.js';
 
-const tilingSchemeRelation = 'http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme';
 const tileTypes = new Set([vectorTileType]);
 const tilesetMetadata = z.object({
   crs: z.string(),
@@ -49,13 +49,9 @@ export function registerTilesTools(server: McpServer, publications: McpPublicati
     const { publication, tileset } = resource(publication_id, tile_matrix_set_id);
     const request = publicationRequest(publication, confirmation, deadline, 'Tiles');
     const description = tilesetMetadata.parse(await readPublicationJson(await request(new URL(tileset.href + '?f=json')), 'Tiles'));
-    const root = tileset.pathname.slice(0, tileset.pathname.lastIndexOf('/collections/'));
     const definition = description.links.find(({ rel }) => rel === tilingSchemeRelation);
     const definitionUrl = definition && URL.parse(definition.href, tileset);
-    if (!definitionUrl || definitionUrl.origin !== tileset.origin || definitionUrl.username || definitionUrl.password ||
-        definitionUrl.hash || definitionUrl.search ||
-        !['TileMatrixSets', 'tileMatrixSets'].some((segment) =>
-          definitionUrl.pathname === `${root}/${segment}/${matrixSet}`)) {
+    if (!definitionUrl || !isMatrixDefinition(definitionUrl, new URL(publication.url))) {
       throw new Error('Публикация не объявляет доступное определение матричной сетки');
     }
     const tileTemplate = tileset.href + '/{tileMatrix}/{tileRow}/{tileCol}?f=mvt';
@@ -72,7 +68,7 @@ export function registerTilesTools(server: McpServer, publications: McpPublicati
     if (alternate) {
       if (alternate.href !== tilejsonUrl) throw new Error('Публикация объявляет недоступную ссылку TileJSON');
       tilejson = tileJsonDocument.parse(await readPublicationJson(await request(new URL(tilejsonUrl)), 'Tiles'));
-      if (tilejson.tiles[0] !== tileset.href + '/{z}/{y}/{x}?f=mvt') {
+      if (tilejson.tiles[0] !== xyzTileJsonTemplate(tileset.href)) {
         throw new Error('TileJSON не содержит канонический шаблон этой публикации');
       }
     }

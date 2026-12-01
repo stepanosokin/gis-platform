@@ -612,10 +612,12 @@ function managedGatewayRoutes(config: FeaturesConfig,
     } else if (tiles || dggs) {
       const paths = ['/?', '/collections', '/openapi',
         '/conformance', ...(dggs ? ['/docs'] : ['/[Tt]ileMatrixSets(/[^/]+)?'])];
-      if (tiles && entries.length) paths.push('/' + collectionRoute(entries.map(([id]) => id), 'tiles'));
       routes.push(corsRoutes(`cors${rootIndex}`, `path_regexp ^${root}(${paths.join('|')})$`, origins));
+      if (tiles && entries.length && mcpUrl(config)) {
+        routes.push(corsRoutes(`cors${routes.length}`, `path_regexp ^${root}/[Tt]ileMatrixSets/${matrixSet}$`, ['null']));
+      }
     }
-    if ((protocol === 'features' || dggs) && entries.length) {
+    if (!mvt && entries.length) {
       routes.push(corsRoutes(`cors${routes.length}`, `path_regexp ^${root}/${collectionRoute(entries.map(([id]) => id), protocol)}$`,
         fileMapOrigins));
     }

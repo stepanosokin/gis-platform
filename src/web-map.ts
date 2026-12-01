@@ -15,7 +15,7 @@ const view = z.strictObject({
 
 export function registerWebMapTemplate(server: McpServer, publications: McpConfiguration['publications'], gateway: string) {
   server.registerTool(webMapTemplateTool, {
-    description: 'Подготовить официальный HTML-шаблон GIS Platform для доступных вам публикаций Features, MVT и DGGS. ' +
+    description: 'Подготовить официальный HTML-шаблон GIS Platform для доступных вам публикаций Features, Maps, Tiles, MVT и DGGS. ' +
       'Сохраните текст результата в файл .html и откройте его в Chrome.',
     annotations: { readOnlyHint: true },
     inputSchema: view,
@@ -63,8 +63,8 @@ export function registerWebMapRoutes(app: Express) {
   for (const asset of webMapAssets) {
     const assetUrl = asset === 'map.js'
       ? new URL('./web-map-v1.js', import.meta.url)
-      : asset.startsWith('web-map-') ? new URL('./' + asset, import.meta.url)
-        : new URL(import.meta.resolve('maplibre-gl/dist/' + asset));
+      : asset.startsWith('maplibre-') ? new URL(import.meta.resolve('maplibre-gl/dist/' + asset))
+        : new URL('./' + asset, import.meta.url);
     app.get(webMapPath + '/' + asset, (_req, res) => {
       res.set('X-Content-Type-Options', 'nosniff').sendFile(fileURLToPath(assetUrl), { cacheControl: false });
     });

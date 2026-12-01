@@ -10,6 +10,7 @@ import { stringify } from 'yaml';
 import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
 import { auth, register, signIn } from './access-client.mjs';
+import { inspectLocalWebMap, localMapActions } from './local-web-map-browser.mjs';
 import { mapLibreBrowserOptions } from './maplibre-browser.mjs';
 import { renderVectorTiles } from './mvt-browser.mjs';
 import { executeQgis } from './qgis-client.mjs';
@@ -17,6 +18,7 @@ import { assertRasterPixels, rasterColors } from './maps-fixtures.mjs';
 import { solidPng } from './raster-tile-fixtures.mjs';
 import { connectMcp, connectModernMcp } from './mcp-client.mjs';
 import { startMcpAuthorization } from '../dist/mcp-oauth-client.js';
+import { PNG } from 'pngjs';
 
 const filename = process.env.GIS_TEST_CONFIG;
 const gateway = process.env.GIS_TEST_PUBLIC_URL;
@@ -251,6 +253,16 @@ test('Tiles catalogs, OpenAPI, descriptions and data follow current access grant
   }
   const privateId = 'private-observations';
   const registeredId = 'registered-observations';
+  const rasterPublications = Object.fromEntries(['public', 'registered', 'private'].map((access) => {
+    const id = access + '-raster';
+    return [id, { source: 'raster', provider: 'maps', protocol: 'maps', access,
+      title: id, description: 'Four colored quadrants', extent: [10, 20, 14, 24] }];
+  }));
+  const mapIds = Object.keys(rasterPublications);
+  const directory = dirname(filename);
+  docker('run', '--rm', '--mount', `type=bind,src=${directory},dst=/results`,
+    '--mount', `type=bind,src=${resolve('tests/maps-fixtures.py')},dst=/fixture-script,readonly`,
+    '--entrypoint', '/venv/bin/python', config.providers.tiles.image, '/fixture-script');
   const browser = createServer();
   await new Promise((resolve, reject) => {
     browser.once('error', reject);
@@ -258,16 +270,24 @@ test('Tiles catalogs, OpenAPI, descriptions and data follow current access grant
   });
   const origin = `http://127.0.0.1:${browser.address().port}`;
   await new Promise((resolve) => browser.close(resolve));
-  await apply({ ...config, cors: { allowed_origins: [origin] }, auth: {
-    mode: 'development', mailpit_port: Number(new URL(process.env.GIS_TEST_MAILPIT).port),
-    secret_file: 'auth-secret', postgres_password_file: 'postgres-password',
-    cli: { port: Number(process.env.GIS_ADMIN_PORT), ca_file: 'ca.pem', cert_file: 'server.pem',
-      key_file: 'server-key.pem', operators: { operator: ['access-write'] } },
-  }, publications: {
-    ...config.publications,
-    [privateId]: { ...publication, access: 'private' },
-    [registeredId]: { ...publication, access: 'registered' },
-  } });
+  await apply({
+    ...config, cors: { allowed_origins: [origin] },
+    sources: { ...config.sources, raster: { type: 'geotiff', path: 'map-control.tif' } },
+    providers: { ...config.providers, maps: { ...config.providers.tiles,
+      api: { ...config.providers.tiles.api, protocol: 'maps', public_root: '/maps' } } },
+    auth: {
+      mode: 'development', mailpit_port: Number(new URL(process.env.GIS_TEST_MAILPIT).port),
+      secret_file: 'auth-secret', postgres_password_file: 'postgres-password',
+      cli: { port: Number(process.env.GIS_ADMIN_PORT), ca_file: 'ca.pem', cert_file: 'server.pem',
+        key_file: 'server-key.pem', operators: { operator: ['access-write'] } },
+    },
+    publications: {
+      ...config.publications,
+      [privateId]: { ...publication, access: 'private' },
+      [registeredId]: { ...publication, access: 'registered' },
+      ...rasterPublications,
+    },
+  });
   const suffixes = ['?f=json', '/tiles?f=json', `/tiles/${matrixSet}?f=json`,
     `/tiles/${matrixSet}?f=tilejson`, `/tiles/${matrixSet}/2/1/2?f=mvt`];
   const pathsFor = (id) => suffixes.map((suffix) => `/tiles/collections/${id}${suffix}`);
@@ -316,6 +336,7 @@ test('Tiles catalogs, OpenAPI, descriptions and data follow current access grant
   await expectAccess(privateId, 403, { Cookie: cookie });
 
   cli('access', 'grant', privateId, '--email', email);
+  cli('access', 'grant', 'private-raster', '--email', email);
   const token = await auth('tokens/create', { name: 'OGC Tiles' }, cookie);
   assert.equal(token.status, 201);
   const { secret } = await token.json();
@@ -349,6 +370,103 @@ test('Tiles catalogs, OpenAPI, descriptions and data follow current access grant
     const [frame] = await renderVectorTiles({ origin, source: gateway + pathsFor(privateId).at(-2),
       layer: privateId, secret, results: dirname(filename), name: 'ogc-tiles-browser' });
     assert.ok(frame.features.some(({ id }) => id === 'row-1'));
+  });
+
+  await t.test('Chrome reads Maps and Tiles from the same local HTML in every access mode', mapLibreBrowserOptions, async () => {
+    const publicIds = [mapIds[0], 'observations'];
+    const registeredIds = [mapIds[1], registeredId];
+    const privateIds = [mapIds[2], privateId];
+    const publicationIds = [...publicIds, ...registeredIds, ...privateIds];
+    const template = await clients[1]('tools/call', { name: 'get_web_map_template',
+      // Keep the colored raster to the right of the access panel in the screenshot.
+      arguments: { publication_ids: publicationIds, center: [-6, 14], zoom: 3 } });
+    assert.notEqual(template.isError, true, 'MCP must offer the same HTML for Maps and Tiles publications');
+    const html = template.content[0].text;
+    assert.ok(!html.includes(access_token));
+    const matrixPath = '/tiles/TileMatrixSets/WebMercatorQuad';
+    const other = 'local-map-without-grant@example.test';
+    await register(other, password);
+    const evidence = await inspectLocalWebMap({ html, gateway, results: directory,
+      name: 'local-maps-tiles', color: [24, 122, 128],
+      async interact({ tab, findTab, until, openMap, newContext }) {
+        const { begin, choose, click, sameCode, signInBrowser } = localMapActions(findTab);
+        const visible = (target, ids) => until(() => target.evaluate(`JSON.stringify(Array.from(
+          document.querySelector('#gis-map-publication').options, option => option.value)) === ${JSON.stringify(JSON.stringify(ids))}`),
+        () => 'The local map did not show the expected publication IDs: ' + JSON.stringify({ ids, responses: target.responses }));
+        const draw = async (target, id) => {
+          await choose(target, id);
+          const raster = mapIds.includes(id);
+          const root = `/${raster ? 'maps' : 'tiles'}/collections/${id}`;
+          const image = root + '/map';
+          const tile = new RegExp(`^${root}/tiles/WebMercatorQuad/[0-9]+/[0-9]+/[0-9]+$`);
+          await until(async () => target.responses.some(({ path, status }) => status === 200 &&
+            (raster ? path === image : tile.test(path))) && await target.evaluate("document.querySelector('#gis-map-status').hidden"),
+          () => 'Chrome did not display ' + id + ': ' + JSON.stringify({ responses: target.responses, errors: target.errors }));
+          const { data } = await target.capture();
+          const png = PNG.sync.read(Buffer.from(data, 'base64'));
+          const pointColors = ([red, green, blue]) => {
+            const pixels = [];
+            for (let i = 0; i < png.data.length; i += 4) {
+              if (png.data[i] === red && png.data[i + 1] === green && png.data[i + 2] === blue) pixels.push(i / 4);
+            }
+            assert.ok(pixels.length, `Expected fixture color for ${id}: ${red},${green},${blue}`);
+            return pixels;
+          };
+          if (raster) {
+            const [nw, ne, sw, se] = rasterColors.map((color) => {
+              const pixels = pointColors(color);
+              const x = pixels.reduce((sum, pixel) => sum + pixel % png.width, 0) / pixels.length;
+              const y = pixels.reduce((sum, pixel) => sum + Math.floor(pixel / png.width), 0) / pixels.length;
+              return { x, y };
+            });
+            assert.ok(nw.x < ne.x && sw.x < se.x && nw.y < sw.y && ne.y < se.y, 'Expected CRS84 raster quadrant order');
+          } else pointColors([24, 122, 128]);
+          assert.ok(target.responses.some(({ path, status }) => path === root && status === 200));
+          if (!raster) for (const path of [matrixPath, root + '/tiles', root + '/tiles/WebMercatorQuad']) {
+            assert.ok(target.responses.some((response) => response.path === path && response.status === 200), path);
+          }
+        };
+        const confirm = async (target, account, expected) => {
+          const request = await begin(target);
+          await signInBrowser(request.site, account, password);
+          await sameCode(request);
+          const accepted = await request.site.evaluate("Array.from(document.querySelectorAll('main li'), item => item.textContent)");
+          assert.deepEqual(accepted.sort(), expected.sort());
+          await click(request.site, 'button[value="allow"]');
+          await until(() => request.site.evaluate("!document.querySelector('button[value=allow]')"),
+            () => 'The site did not record the reader’s decision.');
+          await request.site.close();
+          await target.focus();
+        };
+        await visible(tab, publicIds);
+        for (const id of publicIds) await draw(tab, id);
+        assert.ok(!tab.requests.some(({ method, authorization, cookie }) => method === 'GET' && (authorization || cookie)));
+        const deniedMap = await openMap(await newContext());
+        await confirm(deniedMap, other, [mapIds[1], publication.title]);
+        await visible(deniedMap, [...publicIds, ...registeredIds]);
+        for (const id of registeredIds) await draw(deniedMap, id);
+        for (const id of privateIds) {
+          assert.ok(await deniedMap.evaluate(`document.querySelector('#gis-access-unavailable').textContent.includes(${JSON.stringify(id)})`));
+          assert.ok(!deniedMap.responses.some(({ path }) => path.includes('/collections/' + id)));
+        }
+        await deniedMap.close();
+        await confirm(tab, email, [mapIds[1], mapIds[2], publication.title, publication.title]);
+        await visible(tab, publicationIds);
+        for (const id of privateIds) await draw(tab, id);
+      },
+    });
+    assert.equal(evidence.protocol, 'file:');
+    assert.equal(evidence.rendered, true);
+    for (const [prefix, count] of [['/maps/collections/private-raster', 2], ['/tiles/collections/' + privateId, 4]]) {
+      const protectedReads = evidence.requests.filter(({ method, path, authorization }) =>
+        method === 'GET' && path.startsWith(prefix) && authorization !== undefined);
+      assert.ok(protectedReads.length >= count, prefix);
+      assert.ok(protectedReads.every(({ authorization, cookie }) => authorization && !cookie), prefix);
+    }
+    const matrixReads = evidence.requests.filter(({ path, method, authorization }) =>
+      path === matrixPath && method === 'GET' && authorization !== undefined);
+    assert.ok(matrixReads.length > 0);
+    assert.ok(matrixReads.every(({ authorization, cookie }) => !authorization && !cookie));
   });
 
   cli('access', 'revoke', privateId, '--email', email);

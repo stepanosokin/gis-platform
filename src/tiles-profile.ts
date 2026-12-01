@@ -1,7 +1,7 @@
 import { postgisSource, providerServiceName, type FeaturesConfig, type Publication } from './config.js';
+import { matrixSet } from './ogc-tiles-contract.js';
 
-export const tilesRelation = 'http://www.opengis.net/def/rel/ogc/1.0/tilesets-vector';
-export const matrixSet = 'WebMercatorQuad';
+export { matrixSet, tilesRelation } from './ogc-tiles-contract.js';
 export const maxTileMatrix = 24;
 export const vectorTileType = 'application/vnd.mapbox-vector-tile';
 export const tilesPlugin = 'gis_tiles.MartinTilesProvider';

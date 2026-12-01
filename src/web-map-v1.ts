@@ -2,13 +2,7 @@ import type { LayerSpecification, LngLatLike, Map as MapLibreMap, StyleSpecifica
 import { supportsWebMap, webMapConsentPath, webMapDescriptorPath, webMapDeviceGrant, webMapDevicePath,
   webMapRefreshGrant, webMapTokenPath, type WebMapDescription, type WebMapPublication } from './web-map-contract.js';
 import { drawVector, makeVectorReader, vectorStyle } from './web-map-vector.js';
-type TileJson = {
-  tiles: string[];
-  vector_layers?: { id: string }[];
-  attribution?: string;
-  minzoom?: number;
-  maxzoom?: number;
-};
+import { drawMapImage, readMapImage, readOgcTiles, type TileJson } from './web-map-imagery.js';
 
 const gateway = new URL(import.meta.url).origin;
 const status = document.querySelector<HTMLElement>('#gis-map-status')!;
@@ -22,12 +16,16 @@ class ReadError extends Error {
   constructor(readonly status: number) { super(`HTTP ${status}`); }
 }
 
-async function readJson<T>(url: string, token?: string, signal?: AbortSignal): Promise<T> {
+async function readResource(url: string, token?: string, signal?: AbortSignal) {
   const timeout = AbortSignal.timeout(10_000);
   const response = await fetch(url, { headers: readHeaders(token), credentials: 'omit', redirect: 'error',
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
   if (!response.ok) throw new ReadError(response.status);
-  return response.json();
+  return response;
+}
+
+async function readJson<T>(url: string, token?: string, signal?: AbortSignal): Promise<T> {
+  return (await readResource(url, token, signal)).json();
 }
 
 function publicationResource(url: string, publication: WebMapPublication) {
@@ -39,9 +37,11 @@ function publicationResource(url: string, publication: WebMapPublication) {
   return address.href;
 }
 
-async function styleFor(publication: WebMapPublication, token?: string): Promise<string | StyleSpecification> {
+async function styleFor(publication: WebMapPublication, read: <T>(url: string) => Promise<T>): Promise<string | StyleSpecification> {
   if (publication.style_url) return publicationResource(publication.style_url, publication);
-  const tileJson = await readJson<TileJson>(publicationResource(publication.url, publication), token);
+  const tileJson = publication.protocol === 'tiles'
+    ? await readOgcTiles(publication.url, read, readJson)
+    : await read<TileJson>(publication.url);
   const { attribution, minzoom, maxzoom, tiles, vector_layers } = tileJson;
   // MapLibre applies explicit source options over its defaults, including undefined values.
   const source = { tiles, ...(typeof attribution === 'string' && { attribution }),
@@ -309,6 +309,7 @@ async function openMap() {
   }
   async function display(recover = true) {
     const currentView = ++view;
+    detail.hidden = true;
     if (map) {
       center = map.getCenter();
       zoom = map.getZoom();
@@ -321,19 +322,23 @@ async function openMap() {
       return;
     }
     const anonymous = publicPublications.includes(publication);
-    const token = anonymous ? undefined : access?.token;
+    const token = () => anonymous ? undefined : access?.token;
     showStatus('Загрузка карты…');
     try {
       const read = <T>(path: string, signal?: AbortSignal) => readJson<T>(publicationResource(path, publication),
-        anonymous ? undefined : access?.token, signal);
+        token(), signal);
       const reader = publication.protocol === 'features' || publication.protocol === 'dggs'
         ? await makeVectorReader(publication, read) : undefined;
-      const style = reader ? vectorStyle() : await styleFor(publication, token);
+      const mapImage = publication.protocol === 'maps' && publication.bbox &&
+        await readMapImage(publication.url, publication.bbox, read, async (path) =>
+          (await readResource(publicationResource(path, publication), token())).blob());
+      const style: string | StyleSpecification = reader ? vectorStyle() :
+        mapImage ? { version: 8, sources: {}, layers: [] } : await styleFor(publication, read);
       if (currentView !== view) return;
       const current = new maplibre.Map({ container: 'gis-map', style, center, zoom,
         // The gateway is cross-origin for file:// so same-origin credentials omit cookies.
         transformRequest: (url) => ({ url: publicationResource(url, publication), credentials: 'same-origin',
-          headers: readHeaders(anonymous ? undefined : access?.token) }),
+          headers: readHeaders(token()) }),
       });
       map = current;
       let failed = false;
@@ -348,6 +353,7 @@ async function openMap() {
         handleReadError(publication, currentView, error, recover);
       };
       current.on('error', ({ error }) => fail(error));
+      if (mapImage) current.once('load', () => drawMapImage(current, mapImage));
       if (reader) drawVector(current, reader, detail, completed, fail);
       else current.once('idle', completed);
     } catch (error) {
