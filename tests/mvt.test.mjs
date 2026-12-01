@@ -188,7 +188,9 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
       api: { protocol: 'mvt', scheme: 'http', port: 3000, base_path: '/', public_root: '/mvt',
         links: 'canonical', readiness: '/health' },
     } },
-    publications: { observations: publication, 'observations-copy': { ...publication, access: 'registered' },
+    publications: { observations: publication, 'observations-copy': { ...publication, access: 'registered',
+      title: 'Registered observations' },
+      'observations-hidden': { ...publication, access: 'private', title: 'Title unavailable to this reader' },
       control: { protocol: 'features', provider: 'control-features', source: 'control', access: 'public',
         title: 'Control', description: 'Independent file source', extent: [-180, -85, 180, 85] } },
   };
@@ -219,6 +221,98 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
   const id = martinContainer();
   assert.ok(id);
   assert.deepEqual(JSON.parse(docker('inspect', '--format', '{{json .HostConfig.PortBindings}}', id)) ?? {}, {});
+
+  await t.test('local web maps request independent confirmation codes through the gateway', async () => {
+    const start = (publication_ids = 'observations-copy,unavailable') => request('/mcp/web-map/v1/device', 200, {
+      method: 'POST', headers: { Origin: 'null' },
+      body: new URLSearchParams({ publication_ids }),
+    });
+    const first = await start();
+    assert.equal(first.headers.get('access-control-allow-origin'), 'null');
+    assert.equal(first.headers.has('access-control-allow-credentials'), false);
+    const one = await first.json();
+    const two = await (await start()).json();
+    assert.match(one.user_code, /^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+    assert.notEqual(one.user_code, two.user_code);
+    assert.notEqual(one.device_code, two.device_code);
+    const verification = new URL(one.verification_uri_complete);
+    assert.equal(verification.origin, gateway);
+    assert.ok(!verification.href.includes(one.device_code));
+    const response = await request(verification.pathname + verification.search);
+    const login = await response.text();
+    assert.match(login, /\/api\/auth\/sign-in\/email/);
+    assert.ok(!login.includes(one.device_code));
+    const email = 'device-flow-reader@example.test';
+    const password = randomBytes(24).toString('hex');
+    await register(email, password);
+    const cookie = await signIn(email, password);
+    await request('/mvt/observations-copy', 401, { headers: { Cookie: cookie, Origin: 'null' } });
+    const pageFor = async (url, session = cookie) => (await request(url.pathname + url.search, 200,
+      { headers: { Cookie: session } })).text();
+    const consent = await pageFor(verification);
+    assert.ok(consent.includes(one.user_code));
+    assert.match(consent, /<li>Registered observations<\/li>/);
+    assert.doesNotMatch(consent, /name="publications" value="[^"]*unavailable/);
+    const formFor = (page) => {
+      const body = new URLSearchParams([...page.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)]
+        .map(([, name, value]) => [name, value]));
+      body.set('decision', 'allow');
+      return body;
+    };
+    const approve = formFor(consent);
+    await request(verification.pathname, 403, { method: 'POST', body: approve,
+      headers: { Cookie: cookie, Origin: 'null' } });
+    await request(verification.pathname, 200, { method: 'POST', body: approve,
+      headers: { Cookie: cookie, Origin: gateway } });
+    await request(verification.pathname, 404, { method: 'POST', body: approve,
+      headers: { Cookie: cookie, Origin: gateway } });
+    await setTimeout(one.interval * 1000);
+    const poll = (device_code, expected) => request('/mcp/web-map/v1/token', expected, {
+      method: 'POST', headers: { Origin: 'null' },
+      body: new URLSearchParams({ device_code, grant_type: 'urn:ietf:params:oauth:grant-type:device_code' }),
+    });
+    const granted = await (await poll(one.device_code, 200)).json();
+    assert.deepEqual(granted.publication_ids, ['observations-copy']);
+    assert.ok(granted.expires_in <= 300);
+    assert.equal((await (await poll(two.device_code, 400)).json()).error, 'authorization_pending');
+    assert.equal((await (await poll(one.device_code, 400)).json()).error, 'expired_token');
+    const headers = { Authorization: 'Bearer ' + granted.access_token, Origin: 'null' };
+    const descriptor = await request('/mcp/web-map/v1/publications/observations-copy', 200, { headers });
+    assert.equal((await descriptor.json()).id, 'observations-copy');
+    await request('/mvt/observations-copy', 200, { headers });
+    await request('/api/auth/tokens', 401, { headers });
+    cli('access', 'grant', 'observations-hidden', '--email', email);
+    await request('/mvt/observations-hidden', 200, { headers: { Cookie: cookie, Origin: gateway } });
+    await request('/mvt/observations-hidden', 401, { headers });
+    await request('/mcp/web-map/v1/publications/observations-hidden', 404, { headers });
+    const scoped = await (await start('observations-hidden')).json();
+    const site = new URL(scoped.verification_uri_complete);
+    await request(site.pathname, 200, { method: 'POST', body: formFor(await pageFor(site)),
+      headers: { Cookie: cookie, Origin: gateway } });
+    await setTimeout(scoped.interval * 1000);
+    const permit = await (await poll(scoped.device_code, 200)).json();
+    const scopedHeaders = { Authorization: 'Bearer ' + permit.access_token, Origin: 'null' };
+    await request('/mvt/observations-hidden', 200, { headers: scopedHeaders });
+    cli('access', 'revoke', 'observations-hidden', '--email', email);
+    await request('/mvt/observations-hidden', 403, { headers: scopedHeaders });
+    await request('/mcp/web-map/v1/publications/observations-hidden', 404, { headers: scopedHeaders });
+    cli('users', 'block', '--email', email);
+    cli('users', 'unblock', '--email', email);
+    await request('/mvt/observations-copy', 401, { headers });
+    const freshCookie = await signIn(email, password);
+    const fresh = await (await start('observations-copy')).json();
+    const freshPage = new URL(fresh.verification_uri_complete);
+    await request(freshPage.pathname, 200, { method: 'POST', body: formFor(await pageFor(freshPage, freshCookie)),
+      headers: { Cookie: freshCookie, Origin: gateway } });
+    await setTimeout(fresh.interval * 1000);
+    const freshPermit = await (await poll(fresh.device_code, 200)).json();
+    const freshHeaders = { Authorization: 'Bearer ' + freshPermit.access_token, Origin: 'null' };
+    await request('/mvt/observations-copy', 200, { headers: freshHeaders });
+    const changed = await auth('change-password', { currentPassword: password, newPassword: randomBytes(24).toString('hex') },
+      freshCookie);
+    assert.equal(changed.status, 200);
+    await request('/mvt/observations-copy', 401, { headers: freshHeaders });
+  });
 
   await t.test('MCP returns the official web map template without credentials', async (t) => {
     const client = connectModernMcp(gateway, undefined, 30_000);
@@ -473,8 +567,9 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
         const allowed = await request(root, 204, preflight('null'));
         assert.equal(allowed.headers.get('access-control-allow-origin'), 'null');
         assert.equal(allowed.headers.has('access-control-allow-credentials'), false);
-        const protectedLayer = await request('/mvt/observations-copy', 404, preflight('null'));
-        assert.equal(protectedLayer.headers.has('access-control-allow-origin'), false);
+        const protectedLayer = await request('/mvt/observations-copy', 204, preflight('null'));
+        assert.equal(protectedLayer.headers.get('access-control-allow-origin'), 'null');
+        assert.equal(protectedLayer.headers.has('access-control-allow-credentials'), false);
       });
     await writeFile(filename, stringify(configured));
     const styledPlan = cli('config', 'plan', filename);
@@ -547,6 +642,140 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
     const blocked = await request(paths[2], 200, { headers: { ...bearer, Origin: disallowedOrigin } });
     assert.equal(blocked.headers.get('access-control-allow-origin'), null);
     await request(`${root}/resources/unlisted.png`, 404, { headers: bearer });
+
+    await t.test('Chrome grants two local maps independently and applies the recipient’s current publication rights',
+      mapLibreBrowserOptions, async () => {
+        cli('access', 'grant', 'observations-hidden', '--email', email);
+        const reader = 'received-map-reader@example.test';
+        const guest = 'received-map-guest@example.test';
+        await register(reader, password);
+        await register(guest, password);
+        cli('access', 'grant', id, '--email', reader);
+        const template = await connectModernMcp(gateway, credentials, 30_000)('tools/call', {
+          name: 'get_web_map_template',
+          arguments: { publication_ids: ['observations', 'observations-copy', id, 'observations-hidden'],
+            center: [1, 1], zoom: 5 },
+        });
+        assert.notEqual(template.isError, true);
+        const html = template.content[0].text;
+        assert.doesNotMatch(html, /Title unavailable to this reader|gwm_|device_code|bearer/i);
+        assert.ok(!html.includes(accessToken));
+        const fileOptions = () => Array.from(document.querySelector('#gis-map-publication').options, (option) => option.value);
+        const readOptions = (tab) => tab.evaluate(`(${fileOptions})()`);
+        const evidence = await inspectLocalWebMap({ html, gateway, results: dirname(filename),
+          name: 'protected-local-web-map', color: [220, 31, 71],
+          async interact({ tab, findTab, until, openMap, newContext }) {
+            const ready = async (tab, stage) => {
+              await tab.focus();
+              let state;
+              return until(async () => {
+                state = await tab.evaluate(`(() => {
+                  const status = document.querySelector('#gis-map-status');
+                  return { ready: status?.hidden, message: status?.textContent };
+                })()`);
+                return state.ready;
+              }, () => `${stage}: the local map did not finish drawing. ${JSON.stringify({ state, responses: tab.responses })}`);
+            };
+            const click = (tab, selector) => tab.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+            const options = async (tab, expected) => {
+              await until(async () => (await readOptions(tab))?.join(',') === expected.join(','),
+                () => 'The local map did not update its accessible publications.');
+            };
+            const begin = async (tab) => {
+              await tab.focus();
+              await until(() => tab.evaluate('Boolean(document.querySelector("#gis-access-request"))'),
+                () => 'The map did not offer to request access.');
+              await click(tab, '#gis-access-request');
+              const info = await until(async () => {
+                const code = await tab.evaluate('document.querySelector("#gis-access-code")?.textContent');
+                const url = await tab.evaluate('document.querySelector("#gis-access-link")?.href');
+                return code && url && { code, url };
+              }, () => 'The map did not publish its confirmation code.');
+              return { ...info, site: await findTab(info.url) };
+            };
+            const signInBrowser = async (site, address) => {
+              const login = 'form[action="/api/auth/sign-in/email"]';
+              await until(() => site.evaluate(`Boolean(document.querySelector('${login}'))`),
+                () => 'The confirmation site did not ask for login.');
+              await site.evaluate(`(() => {
+                const form = document.querySelector('${login}');
+                form.elements.namedItem('email').value = ${JSON.stringify(address)};
+                form.elements.namedItem('password').value = ${JSON.stringify(password)};
+                form.requestSubmit();
+              })()`);
+            };
+            const sameCode = (request) => until(() => request.site.evaluate(
+              `document.querySelector('#gis-approval-code')?.textContent === ${JSON.stringify(request.code)}`),
+            () => 'The map and GIS Platform showed different confirmation codes.');
+            const select = async (tab, id) => {
+              await tab.focus();
+              await tab.evaluate(`(() => {
+                const select = document.querySelector('#gis-map-publication');
+                select.value = ${JSON.stringify(id)};
+                select.dispatchEvent(new Event('change'));
+              })()`);
+              await ready(tab, 'Selecting ' + id);
+            };
+
+            await ready(tab, 'The first map');
+            await options(tab, ['observations']);
+            const first = await begin(tab);
+            await signInBrowser(first.site, reader);
+            await sameCode(first);
+            assert.deepEqual(await first.site.evaluate(
+              'Array.from(document.querySelectorAll("main li"), (item) => item.textContent)'),
+            ['Registered observations', 'Observations']);
+            assert.equal(await first.site.evaluate("document.body.innerText.includes('Title unavailable to this reader')"), false);
+            const second = await openMap();
+            await ready(second, 'The second map');
+            const other = await begin(second);
+            assert.notEqual(other.code, first.code);
+            await sameCode(other);
+            assert.equal(await other.site.evaluate('Boolean(document.querySelector("input[type=password]"))'), false);
+
+            await click(first.site, 'button[value="allow"]');
+            await options(tab, ['observations', 'observations-copy', id]);
+            assert.deepEqual(await tab.evaluate(
+              'Array.from(document.querySelectorAll("#gis-access-unavailable li"), (item) => item.textContent)'),
+            ['Публикация observations-hidden недоступна.']);
+            await first.site.close();
+            assert.deepEqual(await readOptions(second), ['observations']);
+            await click(other.site, 'button[value="deny"]');
+            await until(() => second.evaluate('document.querySelector("#gis-access-status").textContent.includes("не предоставлен")'),
+              () => 'The second map did not handle denial.');
+            await ready(second, 'The second map after denial');
+            assert.deepEqual(await readOptions(second), ['observations']);
+            await other.site.close();
+            await second.close();
+
+            const forwarded = await openMap(await newContext());
+            await ready(forwarded, 'The forwarded map');
+            const recipient = await begin(forwarded);
+            await signInBrowser(recipient.site, guest);
+            await sameCode(recipient);
+            assert.deepEqual(await recipient.site.evaluate(
+              'Array.from(document.querySelectorAll("main li"), (item) => item.textContent)'), ['Registered observations']);
+            await click(recipient.site, 'button[value="allow"]');
+            await options(forwarded, ['observations', 'observations-copy']);
+            await recipient.site.close();
+            await select(forwarded, 'observations-copy');
+            assert.ok(forwarded.responses.some(({ path, status }) => path === '/mvt/observations-copy' && status === 200));
+            await select(tab, id);
+          } });
+        assert.equal(evidence.protocol, 'file:');
+        assert.equal(evidence.rendered, true);
+        const loaded = evidence.responses.filter(({ status }) => status === 200).map(({ path }) => path);
+        for (const resource of paths.filter((path) => path !== root + '/1/1/0' && !path.includes('@2x'))) {
+          assert.ok(loaded.some((path) => decodeURIComponent(path) === decodeURIComponent(resource)), resource);
+        }
+        assert.ok(loaded.some((path) => /^\/mvt\/styled-observations\/\d+\/\d+\/\d+$/.test(path)));
+        assert.equal(loaded.some((path) => path.includes('observations-hidden')), false);
+        // Chrome reports the page request headers. Check the worker responses above.
+        const privateReads = evidence.requests.filter(({ method, path, authorization }) =>
+          method === 'GET' && path.startsWith(root) && typeof authorization === 'boolean');
+        assert.ok(privateReads.length >= 5);
+        assert.ok(privateReads.every(({ authorization, cookie }) => authorization === true && cookie === false));
+      });
 
     await t.test('Chrome loads the linked map and sees grant revocation in the same browser', mapLibreBrowserOptions, async () => {
       const fixture = { paths: paths.map((path) => gateway + path), root: gateway + root, style: gateway + paths[2], secret };

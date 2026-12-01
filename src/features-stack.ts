@@ -26,7 +26,8 @@ import { caddyRevisionRoot, caddyRoot, caddyRuntimeDirectory, gatewayAdminSocket
   mcpRuntimeDirectory, prepareLiveGateway, selectGatewayRuntime } from './gateway-runtime.js';
 import { hasMcp, mcpLoopbackBinds, mcpPublications, mcpReadPort, mcpUrl, publicationOperationPath,
   type McpConfiguration } from './mcp-config.js';
-import { webMapAssets, webMapPath } from './web-map-contract.js';
+import { supportsWebMap, webMapAssets, webMapConsentPath, webMapDescriptor, webMapDescriptorPath, webMapDevicePath, webMapPath,
+  webMapTokenPath } from './web-map-contract.js';
 import { mcpAuthorizationMetadata, mcpAuthorizePath, mcpIdentityHeader, mcpProtectedResource,
   mcpRevokePath, mcpTokenPath } from './mcp-auth-contract.js';
 import { builtInProviderId, builtInProviderRoot, hasGeoJson, hasProtocolMetadata, managedProviderRuns, needsMetadataService, pinnedImage,
@@ -328,13 +329,52 @@ ${staticPage('home', '/', 'platform-landing.html')}`;
 		}
 	}
 ` : '';
-  const webMapPathMatch = 'path ' + [...webMapAssets.map((asset) => webMapPath + '/' + asset),
-    webMapPath + '/publications/*'].join(' ');
-  const webMap = mcpHost ? `${corsRoutes('webMapCors', webMapPathMatch,
-    [new URL(config.publicUrl).origin, 'null'])}
+  const webMapPublicPath = 'path ' + [...webMapAssets.map((asset) => webMapPath + '/' + asset),
+    webMapDescriptorPath + '/*'].join(' ');
+  const webMapProtectedPaths = publications.flatMap(([id, publication]) => supportsWebMap(publication.protocol) &&
+    publication.access !== 'public' ? [webMapDescriptorPath + '/' + id] : []);
+  const webMapOrigins = [new URL(config.publicUrl).origin, 'null'];
+  const webMapAccess = config.auth && mcpHost ? `${corsRoutes('webMapDeviceCors',
+    `path ${webMapDevicePath} ${webMapTokenPath}`, webMapOrigins, { methods: 'POST', headers: 'Content-Type' })}
+	@webMapDevice {
+		method POST
+		path ${webMapDevicePath} ${webMapTokenPath}${mcpHost}
+	}
+	handle @webMapDevice {
+		reverse_proxy access:3000 {
+			import gis_public_headers
+			header_up -Cookie
+			header_up -Authorization
+		}
+	}
+	@webMapConsent {
+		method GET POST
+		path ${webMapConsentPath}${mcpHost}
+	}
+	handle @webMapConsent {
+		reverse_proxy access:3000 {
+			import gis_public_headers
+			header_up -Authorization
+		}
+	}
+` : '';
+  const webMapProtected = config.auth && webMapProtectedPaths.length ? `
+	@webMapProtected {
+		method GET HEAD
+		path ${webMapProtectedPaths.join(' ')}${mcpHost}
+	}
+	handle @webMapProtected {
+		reverse_proxy access:3000 {
+			import gis_public_headers
+			header_up -Cookie
+		}
+	}
+` : '';
+  const webMap = mcpHost ? `${corsRoutes('webMapCors', webMapPublicPath, webMapOrigins)}
+${webMapAccess}${webMapProtected}
 	@webMap {
 		method GET HEAD
-		${webMapPathMatch}${mcpHost}
+		${webMapPublicPath}${mcpHost}
 	}
 	handle @webMap {
 		reverse_proxy mcp:3000 {
@@ -503,7 +543,8 @@ ${mcpReadGateway}
 `;
 }
 
-function corsRoutes(name: string, path: string, origins: string[]) {
+function corsRoutes(name: string, path: string, origins: string[],
+  { methods = 'GET, HEAD', headers = 'Authorization' } = {}) {
   const allowed = `header_regexp Origin ^(?:${origins.map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})$`;
   return `
 	@${name}Path ${path}
@@ -519,11 +560,11 @@ function corsRoutes(name: string, path: string, origins: string[]) {
 		${path}
 		method OPTIONS
 		${allowed}
-		header_regexp Access-Control-Request-Method ^(GET|HEAD)$
+		header_regexp Access-Control-Request-Method ^(${methods.split(', ').join('|')})$
 	}
 	header @${name}Preflight {
-		Access-Control-Allow-Methods "GET, HEAD"
-		Access-Control-Allow-Headers Authorization
+		Access-Control-Allow-Methods "${methods}"
+		Access-Control-Allow-Headers "${headers}"
 		Cache-Control no-store
 	}
 	respond @${name}Preflight 204
@@ -670,8 +711,7 @@ function managedGatewayRoutes(config: FeaturesConfig,
         const paths = [collectionRoute(scopedEntries.map(([key]) => key), 'mvt')];
         const styled = scopedEntries.filter(([, entry]) => entry.maplibre).map(([key]) => key);
         if (styled.length) paths.push(`(?:${styled.join('|')})/${mapLibreAssetRoute}`);
-        routes.push(corsRoutes(`cors${routes.length}`, `path_regexp ^${root}/(?:${paths.join('|')})$`,
-          anonymous ? fileMapOrigins : origins));
+        routes.push(corsRoutes(`cors${routes.length}`, `path_regexp ^${root}/(?:${paths.join('|')})$`, fileMapOrigins));
       }
       function addPublicationRoute(anonymous: boolean, upstream: string, match: (name: string) => string,
         recovery = upstream) {
@@ -900,7 +940,8 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
       origin: new URL(config.publicUrl).origin, featuresRoot: new URL(config.publicUrl).pathname,
       production: auth.mode === 'production', smtp,
       registrationEnabled: auth.registration_enabled, mcpResource: mcpResource ?? undefined,
-      ...(mcpResource && { mcpRevocation: true }),
+      ...(mcpResource && { mcpRevocation: true, webMapPublications: mcpPublications(config)
+        .filter(({ protocol, access }) => supportsWebMap(protocol) && access !== 'public').map(webMapDescriptor) }),
       landing,
       publications: Object.fromEntries(publicationEntries(config).map(([id, { access }]) => [id, access])),
       publicationTitles: Object.fromEntries(publicationEntries(config).map(([id, { title }]) => [id, title])),

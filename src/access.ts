@@ -25,6 +25,9 @@ import { authorizePersonalToken, listPersonalTokens, preparePersonalTokens, publ
 import { mcpIdentityHeader } from './mcp-auth-contract.js';
 import { mcpIdentityUser, mountMcpAuthorization } from './mcp-oauth.js';
 import { prepareMcpAuthorization } from './mcp-oauth-store.js';
+import { mountWebMapAccess, webMapTokenUser } from './web-map-access.js';
+import { isWebMapToken, prepareWebMapGrants } from './web-map-grants.js';
+import type { WebMapPublication } from './web-map-contract.js';
 
 interface Settings {
   origin: string;
@@ -42,11 +45,13 @@ interface Settings {
   mcpResource?: string;
   mcpRevocation?: boolean;
   registrationEnabled?: boolean;
+  webMapPublications?: WebMapPublication[];
 }
 
 const settings = JSON.parse(await readFile('/etc/gis/access.json', 'utf8')) as Settings;
 const administratorEmails = new Set(settings.administratorEmails?.map((email) => email.toLowerCase()));
 const publicationModes = new Map(Object.entries(settings.publications));
+const webMapPublications = new Map(settings.webMapPublications?.map((publication) => [publication.id, publication]));
 const hasProtectedPublications = [...publicationModes.values()].some((mode) => mode !== 'public');
 const secureCookies = new URL(settings.origin).protocol === 'https:';
 const readSecret = async (name: string) => (await readFile(`/run/secrets/${name}`, 'utf8')).replace(/\n+$/, '');
@@ -152,6 +157,7 @@ await runMigrations();
 await prepareAccessStore(pool);
 await preparePersonalTokens(pool);
 if (settings.mcpResource) await prepareMcpAuthorization(pool);
+if (settings.webMapPublications) await prepareWebMapGrants(pool);
 if (settings.operators) {
   await startAdminServer(pool, { operators: settings.operators, version: settings.version ?? 'unknown',
     publications: publicationModes, publicationTitles: settings.publicationTitles ?? {}, administratorEmails,
@@ -175,15 +181,22 @@ async function readSession(req: Request) {
 function activeSession(session: Awaited<ReturnType<typeof readSession>>) {
   return session?.user.emailVerified && session.user.active ? session : null;
 }
+async function signInSession(req: Request) {
+  const session = activeSession(await readSession(req));
+  return session ? { userId: session.user.id, sessionId: session.session.id } : undefined;
+}
+
+if (settings.webMapPublications) mountWebMapAccess(app, pool, {
+  origin: settings.origin, featuresRoot: settings.featuresRoot, secret: authSecret, registrationEnabled,
+  publications: webMapPublications, modes: publicationModes, session: signInSession,
+  reader: (userId) => readPublicationReader(pool, userId, administratorEmails),
+});
 
 if (settings.mcpResource) {
   mountMcpAuthorization(app, pool, {
     resource: settings.mcpResource, secret: authSecret, registrationEnabled, featuresRoot: settings.featuresRoot,
     revocation: settings.mcpRevocation === true,
-    readSession: async (req) => {
-      const session = activeSession(await readSession(req));
-      return session ? { userId: session.user.id, sessionId: session.session.id } : undefined;
-    },
+    readSession: signInSession,
     readablePublications: async (userId) => {
       const reader = await readPublicationReader(pool, userId, administratorEmails);
       return [...publicationModes].flatMap(([id, mode]) => publicationAccess(mode, id, reader) === 200 ? [id] : []);
@@ -201,7 +214,18 @@ async function readPublicationIdentity(req: Request, publication?: readonly [str
   }
   const secret = publicationBearer(req);
   if (secret !== undefined) {
+    if (secret && isWebMapToken(secret)) {
+      if (!publication || !webMapPublications.has(publication[0])) return null;
+      const userId = await webMapTokenUser(pool, settings.origin, secret, publication[0]);
+      if (!userId) return null;
+      const reader = await readPublicationReader(pool, userId, administratorEmails);
+      return reader?.emailVerified ? { reader, userId, tokenId: undefined } : null;
+    }
     if (secret) return authorizePersonalToken(pool, secret, administratorEmails, publication ? [publication] : publicationModes);
+    await pool.query('SELECT 1');
+    return null;
+  }
+  if (publication && webMapPublications.has(publication[0]) && req.get('Origin') === 'null') {
     await pool.query('SELECT 1');
     return null;
   }

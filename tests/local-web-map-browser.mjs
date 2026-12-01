@@ -15,7 +15,7 @@ async function until(read, message) {
   assert.fail(message());
 }
 
-export async function inspectLocalWebMap({ html, gateway, results, name = 'public-web-map', color }) {
+export async function inspectLocalWebMap({ html, gateway, results, name = 'public-web-map', color, interact }) {
   const file = join(results, name + '.html');
   await writeFile(file, html);
   const url = pathToFileURL(file).href;
@@ -37,15 +37,16 @@ export async function inspectLocalWebMap({ html, gateway, results, name = 'publi
         if (error.code !== 'ENOENT') throw error;
       }
     }, () => 'Chrome did not start its debugging listener.');
-    const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
-    socket = new WebSocket(targets.find(({ type }) => type === 'page').webSocketDebuggerUrl);
+    const list = 'http://127.0.0.1:' + port + '/json';
+    const browserTarget = await (await fetch(list + '/version')).json();
+    socket = new WebSocket(browserTarget.webSocketDebuggerUrl);
     await new Promise((resolve, reject) => {
       socket.addEventListener('open', resolve, { once: true });
       socket.addEventListener('error', reject, { once: true });
     });
     let id = 0;
     const calls = new Map();
-    const responses = [];
+    const observed = new Map();
     const instrumentationErrors = [];
     function command(method, params, sessionId) {
       return new Promise((resolve, reject) => {
@@ -58,7 +59,7 @@ export async function inspectLocalWebMap({ html, gateway, results, name = 'publi
       });
     }
     socket.addEventListener('message', ({ data }) => {
-      const { id, result, error, method, params } = JSON.parse(data);
+      const { id, result, error, method, params, sessionId } = JSON.parse(data);
       if (id) {
         const call = calls.get(id);
         calls.delete(id);
@@ -67,21 +68,70 @@ export async function inspectLocalWebMap({ html, gateway, results, name = 'publi
         else call?.resolve(result);
       } else if (method === 'Network.responseReceived' && params.response.url.startsWith(gateway + '/')) {
         const { url, status } = params.response;
-        responses.push({ path: new URL(url).pathname, status });
-      } else if (method === 'Target.attachedToTarget') {
+        observed.get(sessionId)?.responses.push({ path: new URL(url).pathname, status });
+      } else if (method === 'Network.requestWillBeSent' || method === 'Network.requestWillBeSentExtraInfo') {
+        const page = observed.get(sessionId);
+        if (!page) return;
+        const key = sessionId + ':' + params.requestId;
+        const request = page.requests.get(key) ?? {};
+        if (method === 'Network.requestWillBeSent' && params.request.url.startsWith(gateway + '/')) {
+          request.path = new URL(params.request.url).pathname;
+          request.method = params.request.method;
+        } else if (method === 'Network.requestWillBeSentExtraInfo') {
+          const names = Object.keys(params.headers).map((header) => header.toLowerCase());
+          request.authorization = names.includes('authorization');
+          request.cookie = names.includes('cookie');
+        }
+        page.requests.set(key, request);
+      } else if (method === 'Target.attachedToTarget' && observed.has(sessionId)) {
+        observed.set(params.sessionId, observed.get(sessionId));
         void command('Network.enable', {}, params.sessionId)
           .then(() => command('Runtime.runIfWaitingForDebugger', {}, params.sessionId))
           .catch((error) => { instrumentationErrors.push(error.message); });
       }
     });
-    const evaluate = async (expression) => {
-      const { result, exceptionDetails } = await command('Runtime.evaluate', { expression, returnByValue: true });
-      assert.equal(exceptionDetails, undefined, result.description);
-      return result.value;
+    async function connect(targetId) {
+      const { sessionId } = await command('Target.attachToTarget', { targetId, flatten: true });
+      const responses = [];
+      const requests = new Map();
+      observed.set(sessionId, { responses, requests });
+      await command('Network.enable', {}, sessionId);
+      await command('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId);
+      return {
+        responses,
+        get requests() {
+          return [...requests.values()].filter(({ path }) => path);
+        },
+        async evaluate(expression) {
+          const { result, exceptionDetails } = await command('Runtime.evaluate',
+            { expression, returnByValue: true, userGesture: true }, sessionId);
+          assert.equal(exceptionDetails, undefined, 'Chrome could not evaluate test interaction.');
+          return result.value;
+        },
+        async navigate(url) {
+          assert.equal((await command('Page.navigate', { url }, sessionId)).errorText, undefined);
+        },
+        focus: () => command('Page.bringToFront', {}, sessionId),
+        close: () => command('Target.closeTarget', { targetId }),
+        capture: () => command('Page.captureScreenshot', {}, sessionId),
+      };
+    }
+    async function open(url, browserContextId) {
+      const { targetId } = await command('Target.createTarget', { url: 'about:blank', browserContextId });
+      const tab = await connect(targetId);
+      await tab.navigate(url);
+      return tab;
+    }
+    const targets = async () => (await command('Target.getTargets')).targetInfos;
+    const findTab = async (url) => {
+      const target = await until(async () => (await targets()).find((target) => target.url === url),
+        () => 'The GIS Platform confirmation tab did not open.');
+      return connect(target.targetId);
     };
-    await command('Network.enable');
-    await command('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
-    assert.equal((await command('Page.navigate', { url })).errorText, undefined);
+    const mainTab = await open(url);
+    if (interact) await interact({ tab: mainTab, findTab, until, openMap: (context) => open(url, context),
+      newContext: async () => (await command('Target.createBrowserContext')).browserContextId });
+    const { evaluate, responses } = mainTab;
     let page;
     await until(async () => {
       page = await evaluate(`({ protocol: location.protocol, canvas: Boolean(document.querySelector('canvas')),
@@ -89,13 +139,13 @@ export async function inspectLocalWebMap({ html, gateway, results, name = 'publi
         message: document.querySelector('#gis-map-status')?.textContent })`);
       return page.protocol === 'file:' && page.canvas && page.ready;
     }, () => JSON.stringify({ page, responses, instrumentationErrors }));
-    const { data } = await command('Page.captureScreenshot');
+    const { data } = await mainTab.capture();
     const screenshot = Buffer.from(data, 'base64');
     await writeFile(join(results, name + '.png'), screenshot);
     const pixels = PNG.sync.read(screenshot).data;
     const rendered = pixels.some((channel, index) => index % 4 === 0 && channel === color[0] &&
       pixels[index + 1] === color[1] && pixels[index + 2] === color[2]);
-    const evidence = { protocol: page.protocol, rendered, responses };
+    const evidence = { protocol: page.protocol, rendered, responses, requests: mainTab.requests };
     await writeFile(join(results, name + '.json'), JSON.stringify(evidence));
     return evidence;
   } catch (error) {

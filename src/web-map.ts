@@ -4,17 +4,18 @@ import type { Express } from 'express';
 import { z } from 'zod';
 import type { McpConfiguration } from './mcp-config.js';
 import { readRuntimeSettings, webMapPublications } from './mcp-runtime.js';
-import { webMapAssets, webMapPath, webMapTemplateTool, type WebMapDescription, type WebMapPublication } from './web-map-contract.js';
+import { publicationIdPattern, webMapAssets, webMapDescriptor, webMapDescriptorPath, webMapPath,
+  webMapTemplateTool, type WebMapDescription } from './web-map-contract.js';
 
 const view = z.strictObject({
-  publication_ids: z.array(z.string().regex(/^[a-z][a-z0-9-]{0,62}$/)).min(1).max(20),
+  publication_ids: z.array(z.string().regex(publicationIdPattern)).min(1).max(20),
   center: z.tuple([z.number().min(-180).max(180), z.number().min(-85).max(85)]).default([0, 0]),
   zoom: z.number().min(0).max(24).default(1),
 });
 
 export function registerWebMapTemplate(server: McpServer, publications: McpConfiguration['publications'], gateway: string) {
   server.registerTool(webMapTemplateTool, {
-    description: 'Подготовить официальный HTML-шаблон GIS Platform для публичных публикаций MVT. ' +
+    description: 'Подготовить официальный HTML-шаблон GIS Platform для доступных вам публикаций MVT. ' +
       'Сохраните текст результата в файл .html и откройте его в Chrome.',
     annotations: { readOnlyHint: true },
     inputSchema: view,
@@ -59,21 +60,19 @@ export function registerWebMapRoutes(app: Express) {
   for (const asset of webMapAssets) {
     const assetUrl = asset === 'map.js'
       ? new URL('./web-map-v1.js', import.meta.url)
-      : new URL(import.meta.resolve('maplibre-gl/dist/' + asset));
+      : asset === 'web-map-contract.js' ? new URL('./web-map-contract.js', import.meta.url)
+        : new URL(import.meta.resolve('maplibre-gl/dist/' + asset));
     app.get(webMapPath + '/' + asset, (_req, res) => {
       res.set('X-Content-Type-Options', 'nosniff').sendFile(fileURLToPath(assetUrl), { cacheControl: false });
     });
   }
-  app.get(webMapPath + '/publications/:id', async (req, res) => {
+  app.get(webMapDescriptorPath + '/:id', async (req, res) => {
     const publications = webMapPublications(await readRuntimeSettings());
     const publication = publications.find(({ id }) => id === req.params.id);
     if (!publication) {
       res.status(404).end();
       return;
     }
-    const { id, title, protocol, url, protocol_metadata } = publication;
-    const descriptor: WebMapPublication = { id, title, protocol, url,
-      style_url: 'style_url' in protocol_metadata ? protocol_metadata.style_url : undefined };
-    res.json(descriptor);
+    res.json(webMapDescriptor(publication));
   });
 }

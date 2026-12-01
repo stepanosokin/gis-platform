@@ -6,7 +6,7 @@ import type { ActiveState } from './configuration-state.js';
 import { canonicalValue, operationInputSchema } from './mcp-adapter-contract.js';
 import { adapterOperations } from './mcp-adapter.js';
 import { mcpPublications, publicationTools, type McpConfiguration } from './mcp-config.js';
-import { webMapTemplateTool } from './web-map-contract.js';
+import { supportsWebMap, webMapTemplateTool } from './web-map-contract.js';
 
 type PreviousPublication = Omit<McpConfiguration['publications'][number], 'access'>;
 type Archived = { origin: string; revision?: string; catalogVersion?: undefined } |
@@ -60,13 +60,13 @@ export function visiblePublications(settings: RuntimeSettings, authInfo?: AuthIn
 }
 
 export function webMapPublications(settings: RuntimeSettings) {
-  return settings.webMaps ? settings.publicPublications.filter(({ protocol }) => protocol === 'mvt') : [];
+  return settings.webMaps ? settings.publicPublications.filter(({ protocol }) => supportsWebMap(protocol)) : [];
 }
 
 export function webMapTemplatePublications(settings: RuntimeSettings, visible: McpConfiguration['publications']) {
   // An archived custom adapter can predate the reserved tool name.
   return visible.some(({ operations }) => operations?.some(({ name }) => name === webMapTemplateTool))
-    ? [] : webMapPublications(settings);
+    ? [] : visible.filter(({ protocol }) => settings.webMaps && supportsWebMap(protocol));
 }
 
 export function toolRegistryFingerprint(settings: RuntimeSettings, authInfo?: AuthInfo) {
