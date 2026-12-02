@@ -46,6 +46,7 @@ export async function selectGatewayRuntime(config: FeaturesConfig, directory: st
     settings.catalogVersion = 2;
     settings.publications = mcpPublications(config).filter(({ access }) => access === 'public');
   }
+  if (settings.oauthResource) settings.registrationEnabled = config.auth !== undefined && config.auth.registration_enabled !== false;
   settings.revision = basename(directory);
   const gateway = await prepareLiveGateway(directory, tlsArchived);
   await replaceStateFile(join(mcpRuntimeDirectory(directory), 'mcp.json'), JSON.stringify(settings));

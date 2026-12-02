@@ -48,11 +48,14 @@ const handler = createMcpHandler(async ({ era, authInfo, requestInfo }) => {
   const featureResourceAuthority = settings.featureResources ? new URL(settings.origin).host : undefined;
   const visible = visiblePublications(settings, authInfo);
   const signIn = signInResource(settings, visible);
+  const registrationUrl = settings.resource && settings.registrationEnabled === true
+    ? new URL('/account/register', settings.resource).href : undefined;
+  const instructions = catalogInstructions(!!registrationUrl);
   const server = new McpServer({ name: 'GIS Platform', version: '0.1.0' }, {
     capabilities: { tools: { ...(settings.revision && { listChanged: true }) },
       ...(featureResourceAuthority && { resources: { listChanged: false } }) },
     supportedProtocolVersions: era === 'legacy' ? [legacyVersion] : supportedVersions,
-    ...(settings.resource && { instructions: signIn ? `${catalogInstructions} ${signInRequestPrompt}` : catalogInstructions }),
+    ...(settings.resource && { instructions: signIn ? `${instructions} ${signInRequestPrompt}` : instructions }),
   });
   const features = visible.filter(({ protocol }) => protocol === 'features');
   const proof = authInfo?.extra?.confirmation;
@@ -60,6 +63,7 @@ const handler = createMcpHandler(async ({ era, authInfo, requestInfo }) => {
   registerCatalogTools(server, visible, reading, {
     confirmation,
     signInGuidance: settings.resource && !authInfo ? signInCatalogGuidance(settings.resource, !!signIn) : undefined,
+    registrationUrl,
   });
   if (signIn) registerMcpSignIn(server, signIn, authInfo !== undefined);
   const webMaps = webMapTemplatePublications(settings, visible);

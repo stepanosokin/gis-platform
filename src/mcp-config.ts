@@ -79,6 +79,7 @@ export interface McpConfiguration {
   publications: ReturnType<typeof mcpPublications>;
   adapters?: Record<string, McpAdapterOperation[]>;
   oauthResource?: string;
+  registrationEnabled?: boolean;
   featuresLimits?: FeaturesConfig['featuresLimits'];
   mapsRead?: true;
   tilesRead?: true;

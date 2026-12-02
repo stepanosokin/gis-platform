@@ -506,6 +506,12 @@ test('MCP Features checks both versions for current access again when a cursor i
 test('MCP OAuth lets a browser-confirmed user read with current permissions on both versions', async () => {
   const anonymousClients = [await connectMcp(gateway), connectModernMcp(gateway)];
   for (const mcp of anonymousClients) {
+    const catalog = await mcp('tools/call', { name: 'list_publications' });
+    assert.match(catalog.structuredContent.sign_in_hint, /после выбора.*зарегистрироваться/i);
+    assert.ok(catalog.structuredContent.sign_in_hint.includes(`${gateway}/account/register`));
+    assert.match(catalog.structuredContent.sign_in_hint, /подтвердить (email|адрес электронной почты)/i);
+    assert.ok(catalog.structuredContent.sign_in_hint.includes(`${gateway}/account/profile`));
+    assert.match(catalog.structuredContent.sign_in_hint, /входит в браузере под новой подтверждённой учётной записью/);
     const request = await mcp('tools/call', { name: 'request_login' });
     assert.deepEqual(request.structuredContent, {
       status: 'sign_in_required',
@@ -1653,6 +1659,23 @@ test('MCP OAuth still signs in an existing account when self-registration is dis
     const registration = await request('/account/register');
     assert.equal(registration.status, 404);
     assert.doesNotMatch(await (await request('/')).text(), /\/account\/register/);
+    async function checkAnonymousChoices() {
+      for (const mcp of [await connectMcp(gateway), connectModernMcp(gateway)]) {
+        const catalog = await mcp('tools/call', { name: 'list_publications' });
+        assert.doesNotMatch(JSON.stringify(catalog), /зарегистрироваться|\/account\/register/i);
+        assert.match(catalog.structuredContent.sign_in_hint, /войти или продолжить анонимно/i);
+      }
+    }
+    await checkAnonymousChoices();
+    const manifest = join(process.env.GIS_STATE_DIR, 'mcp-runtime', 'mcp.json');
+    const selected = await readFile(manifest, 'utf8');
+    const { registrationEnabled: _, ...oldManifest } = JSON.parse(selected);
+    await writeFile(manifest, JSON.stringify(oldManifest));
+    try {
+      await checkAnonymousChoices();
+    } finally {
+      await writeFile(manifest, selected);
+    }
     const signup = await auth('sign-up/email', { email: 'mcp-disabled@example.test', password, name: 'Disabled' });
     assert.equal(signup.status, 400);
     const flow = await startMcpAuthorization(`${gateway}/mcp`, callback);
