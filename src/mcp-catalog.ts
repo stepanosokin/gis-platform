@@ -3,19 +3,27 @@ import { z } from 'zod';
 import { publicationTools, type McpConfiguration } from './mcp-config.js';
 import { describeDggs } from './mcp-dggs.js';
 
-const anonymousCatalogGuidance =
-  'Покажи публичный результат, включая пустой список. При первом анонимном просмотре в диалоге ' +
-  'в том же ответе один раз предложи зарегистрироваться, войти или продолжить анонимно. Объясни, что после входа ' +
-  'могут быть доступны дополнительные публикации. Сведения о наличии конкретных закрытых публикаций остаются конфиденциальными. ' +
-  'После выбора анонимного режима вернись к вопросу входа только по явной просьбе пользователя.';
+function accountChoices(registrationEnabled: boolean) {
+  return registrationEnabled ? 'зарегистрироваться, войти или продолжить анонимно' : 'войти или продолжить анонимно';
+}
 
-const anonymousCatalogInvitation =
-  'При первом анонимном просмотре в диалоге добавь приглашение в этот же ответ после списка. ' +
-  'После выбора анонимного режима повторяй его только по явной просьбе пользователя.\n\n' +
-  'После входа могут быть доступны дополнительные публикации. Хотите зарегистрироваться, войти или продолжить анонимно?';
+function anonymousCatalogGuidance(registrationEnabled: boolean) {
+  return 'Покажи публичный результат, включая пустой список. При первом анонимном просмотре в диалоге ' +
+    `в том же ответе один раз предложи ${accountChoices(registrationEnabled)}. Объясни, что после входа ` +
+    'могут быть доступны дополнительные публикации. Сведения о наличии конкретных закрытых публикаций остаются конфиденциальными. ' +
+    'После выбора анонимного режима вернись к вопросу входа только по явной просьбе пользователя.';
+}
 
-export const catalogInstructions =
-  'Поле sign_in_hint в результате list_publications означает, что каталог открыт анонимно. ' + anonymousCatalogGuidance;
+function anonymousCatalogInvitation(registrationEnabled: boolean) {
+  return 'При первом анонимном просмотре в диалоге добавь приглашение в этот же ответ после списка. ' +
+    'После выбора анонимного режима повторяй его только по явной просьбе пользователя.\n\n' +
+    `После входа могут быть доступны дополнительные публикации. Хотите ${accountChoices(registrationEnabled)}?`;
+}
+
+export function catalogInstructions(registrationEnabled: boolean) {
+  return 'Поле sign_in_hint в результате list_publications означает, что каталог открыт анонимно. ' +
+    anonymousCatalogGuidance(registrationEnabled);
+}
 
 function toolsFor(publication: McpConfiguration['publications'][number], reading: Parameters<typeof publicationTools>[1]) {
   return [...publicationTools(publication.protocol, reading), ...(publication.operations ?? []).map(({ name }) => name)];
@@ -50,14 +58,22 @@ function readCursor(cursor: string) {
 }
 
 export function registerCatalogTools(server: McpServer, publications: McpConfiguration['publications'],
-  reading: Parameters<typeof publicationTools>[1], { confirmation, signInGuidance }: {
-    confirmation?: string; signInGuidance?: string;
+  reading: Parameters<typeof publicationTools>[1], { confirmation, signInGuidance, registrationUrl }: {
+    confirmation?: string; signInGuidance?: string; registrationUrl?: string;
   }) {
+  const registrationGuidance = registrationUrl
+    ? `После выбора «Зарегистрироваться» предложи открыть ${registrationUrl} в браузере, создать учётную запись ` +
+      'и подтвердить адрес электронной почты. Когда пользователь подтвердит завершение регистрации в текущем диалоге, ' +
+      `если в браузере открыт сеанс другой учётной записи, предложи завершить его на странице ${new URL('/account/profile', registrationUrl).href}. ` +
+      'Затем используй штатный вход для того же MCP-подключения. Пользователь входит в браузере под новой подтверждённой учётной записью. ' +
+      'После входа повтори исходный запрос с теми же параметрами.'
+    : '';
   const signInHint = signInGuidance ? {
-    sign_in_hint: `Каталог открыт анонимно. ${anonymousCatalogGuidance}\n\n${signInGuidance}`,
+    sign_in_hint: [`Каталог открыт анонимно. ${anonymousCatalogGuidance(!!registrationUrl)}`,
+      registrationGuidance, signInGuidance].filter(Boolean).join('\n\n'),
   } : {};
   const invitation = signInGuidance
-    ? `${anonymousCatalogInvitation}\n\nПосле согласия пользователя используй порядок входа из sign_in_hint для этого подключения.`
+    ? `${anonymousCatalogInvitation(!!registrationUrl)}\n\nПосле выбора пользователя используй указания из sign_in_hint.`
     : undefined;
   server.registerTool('list_publications', {
     description: 'Найти доступные публикации по названию, протоколу, экземпляру или инструменту MCP. ' +
