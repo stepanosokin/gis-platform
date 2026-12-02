@@ -3,6 +3,20 @@ import { z } from 'zod';
 import { publicationTools, type McpConfiguration } from './mcp-config.js';
 import { describeDggs } from './mcp-dggs.js';
 
+const anonymousCatalogGuidance =
+  'Покажи публичный результат, включая пустой список. При первом анонимном просмотре в диалоге ' +
+  'в том же ответе один раз предложи зарегистрироваться, войти или продолжить анонимно. Объясни, что после входа ' +
+  'могут быть доступны дополнительные публикации. Сведения о наличии конкретных закрытых публикаций остаются конфиденциальными. ' +
+  'После выбора анонимного режима вернись к вопросу входа только по явной просьбе пользователя.';
+
+const anonymousCatalogInvitation =
+  'При первом анонимном просмотре в диалоге добавь приглашение в этот же ответ после списка. ' +
+  'После выбора анонимного режима повторяй его только по явной просьбе пользователя.\n\n' +
+  'После входа могут быть доступны дополнительные публикации. Хотите зарегистрироваться, войти или продолжить анонимно?';
+
+export const catalogInstructions =
+  'Поле sign_in_hint в результате list_publications означает, что каталог открыт анонимно. ' + anonymousCatalogGuidance;
+
 function toolsFor(publication: McpConfiguration['publications'][number], reading: Parameters<typeof publicationTools>[1]) {
   return [...publicationTools(publication.protocol, reading), ...(publication.operations ?? []).map(({ name }) => name)];
 }
@@ -21,8 +35,10 @@ function catalogEntry({ id, title, protocol, provider, url }: McpConfiguration['
   return { id, title, protocol, provider, url };
 }
 
-function toolResult(result: Record<string, unknown>) {
-  return { content: [{ type: 'text' as const, text: JSON.stringify(result) }], structuredContent: result };
+function toolResult(result: Record<string, unknown>, invitation?: string) {
+  const content = [{ type: 'text' as const, text: JSON.stringify(result) }];
+  if (invitation) content.push({ type: 'text', text: invitation });
+  return { content, structuredContent: result };
 }
 
 function readCursor(cursor: string) {
@@ -34,9 +50,17 @@ function readCursor(cursor: string) {
 }
 
 export function registerCatalogTools(server: McpServer, publications: McpConfiguration['publications'],
-  reading: Parameters<typeof publicationTools>[1], confirmation?: string) {
+  reading: Parameters<typeof publicationTools>[1], { confirmation, offerSignIn }: {
+    confirmation?: string; offerSignIn: boolean;
+  }) {
+  const signInHint = offerSignIn ? {
+    sign_in_hint: 'Каталог открыт анонимно. ' + anonymousCatalogGuidance,
+  } : {};
+  const invitation = offerSignIn ? anonymousCatalogInvitation : undefined;
   server.registerTool('list_publications', {
-    description: 'Найти доступные публикации по названию, протоколу, экземпляру или инструменту MCP.',
+    description: 'Найти доступные публикации по названию, протоколу, экземпляру или инструменту MCP. ' +
+      'Если результат содержит sign_in_hint, при первом анонимном просмотре в диалоге покажи приглашение ' +
+      'вместе со списком, в том числе пустым. После выбора анонимного режима предлагай вход только по явной просьбе.',
     annotations: { readOnlyHint: true },
     inputSchema: filters.extend({
       cursor: z.string().min(1).regex(/^[A-Za-z0-9_-]+$/)
@@ -59,11 +83,11 @@ export function registerCatalogTools(server: McpServer, publications: McpConfigu
       if (page.length === limit) {
         const next_cursor = Buffer.from(JSON.stringify({ after: page[limit - 1]!.id, filters: state.filters }))
           .toString('base64url');
-        return toolResult({ publications: page, next_cursor });
+        return toolResult({ ...signInHint, publications: page, next_cursor }, invitation);
       }
       page.push(catalogEntry(publication));
     }
-    return toolResult({ publications: page });
+    return toolResult({ ...signInHint, publications: page }, invitation);
   });
   server.registerTool('describe_publication', {
     description: 'Получить описание, метаданные протокола и имена применимых инструментов MCP.',

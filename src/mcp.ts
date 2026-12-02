@@ -3,7 +3,7 @@ import { toNodeHandler } from '@modelcontextprotocol/node';
 import { bearerAuthChallengeResponse, createMcpHandler, McpServer, OAuthError, OAuthErrorCode, ProtocolErrorCode,
   verifyBearerToken } from '@modelcontextprotocol/server';
 import express from 'express';
-import { registerCatalogTools } from './mcp-catalog.js';
+import { catalogInstructions, registerCatalogTools } from './mcp-catalog.js';
 import { registerFeatureResources, registerFeaturesTool, registerQueryFeaturesTool } from './mcp-features.js';
 import { registerMapTool } from './mcp-maps.js';
 import { registerTilesTools } from './mcp-tiles.js';
@@ -48,12 +48,15 @@ const handler = createMcpHandler(async ({ era, authInfo, requestInfo }) => {
     capabilities: { tools: { ...(settings.revision && { listChanged: true }) },
       ...(featureResourceAuthority && { resources: { listChanged: false } }) },
     supportedProtocolVersions: era === 'legacy' ? [legacyVersion] : supportedVersions,
+    ...(settings.resource && { instructions: catalogInstructions }),
   });
   const visible = visiblePublications(settings, authInfo);
   const features = visible.filter(({ protocol }) => protocol === 'features');
   const proof = authInfo?.extra?.confirmation;
   const confirmation = typeof proof === 'string' ? proof : undefined;
-  registerCatalogTools(server, visible, reading, confirmation);
+  registerCatalogTools(server, visible, reading, {
+    confirmation, offerSignIn: settings.resource !== null && authInfo === undefined,
+  });
   const webMaps = webMapTemplatePublications(settings, visible);
   if (webMaps.length) registerWebMapTemplate(server, webMaps, settings.origin);
   if (featureResourceAuthority) registerFeatureResources(server, features, featureResourceAuthority, confirmation);

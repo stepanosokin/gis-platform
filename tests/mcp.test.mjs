@@ -77,12 +77,14 @@ test('the public home page links to the configured MCP endpoint', async () => {
 test('the MCP catalog searches and filters public publications through the gateway', async () => {
   const request = await connectMcp(gateway);
   const list = (args) => request('tools/call', { name: 'list_publications', arguments: args });
-  assert.deepEqual((await list({
+  const publicCatalog = await list({
     query: 'PLACES', protocol: 'features', provider: 'file-features', operation: 'get_feature',
-  })).structuredContent, { publications: [{
+  });
+  assert.deepEqual(publicCatalog.structuredContent, { publications: [{
     id: 'places', title: 'Example places', protocol: 'features', provider: 'file-features',
     url: `${gateway}/pygeoapi/features/collections/places`,
   }] });
+  assert.deepEqual(publicCatalog.content, [{ type: 'text', text: JSON.stringify(publicCatalog.structuredContent) }]);
   for (const args of [{ query: 'elsewhere' }, { protocol: 'maps' }, { provider: 'other' }, { operation: 'get_map' }]) {
     assert.deepEqual((await list(args)).structuredContent, { publications: [] });
   }

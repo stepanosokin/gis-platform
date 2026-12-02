@@ -11,7 +11,8 @@ import { setTimeout } from 'node:timers/promises';
 import express from 'express';
 import { parse, stringify } from 'yaml';
 import { auth, cookieFrom, emailLink, register, request, session, signIn } from './access-client.mjs';
-import { connectMcp, connectModernMcp, mcpRequest, mcpVersion, modernMcpRequest, responseMessage } from './mcp-client.mjs';
+import { connectMcp, connectModernMcp, mcpInitialize, mcpRequest, mcpVersion,
+  modernMcpRequest, responseMessage } from './mcp-client.mjs';
 import { McpOAuthReauthorizationError, McpOAuthUnavailableError, openMcpOAuthSession,
   startMcpAuthorization } from '../dist/mcp-oauth-client.js';
 import { mountMcpAuthorization } from '../dist/mcp-oauth.js';
@@ -551,7 +552,11 @@ test('MCP OAuth lets a browser-confirmed user read with current permissions on b
   const catalog = async (mcp) => (await mcp('tools/call', { name: 'list_publications' })).structuredContent;
   const ids = ({ publications }) => publications.map(({ id }) => id);
   for (const mcp of clients) {
-    assert.deepEqual(ids(await catalog(mcp)), ['places', 'registered-places']);
+    const signedInResult = await mcp('tools/call', { name: 'list_publications' });
+    const signedIn = signedInResult.structuredContent;
+    assert.deepEqual(ids(signedIn), ['places', 'registered-places']);
+    assert.equal(Object.hasOwn(signedIn, 'sign_in_hint'), false);
+    assert.deepEqual(signedInResult.content, [{ type: 'text', text: JSON.stringify(signedIn) }]);
     assert.equal((await mcp('tools/call', featureCall('registered-places'))).structuredContent.id, 'central');
     const hidden = await mcp('tools/call', featureCall('private-places'));
     assert.equal(hidden.isError, true);
@@ -641,9 +646,34 @@ test('anonymous MCP hides a configured private publication from the catalog and 
   assert.equal(home.status, 200);
   assert.ok((await home.text()).includes(`<a href="${gateway}/mcp">MCP</a>`));
 
+  for (const response of await Promise.all([mcpInitialize(gateway), modernMcpRequest(gateway, 'server/discover')])) {
+    assert.equal(response.status, 200);
+    const { result } = JSON.parse(await responseMessage(response));
+    assert.match(result.instructions, /первом анонимном просмотре в диалоге/);
+    assert.match(result.instructions, /зарегистрироваться, войти или продолжить анонимно/);
+    assert.match(result.instructions, /только по явной просьбе пользователя/);
+  }
+
   for (const mcp of [await connectMcp(gateway), connectModernMcp(gateway)]) {
     const catalog = await mcp('tools/call', { name: 'list_publications' });
     assert.deepEqual(catalog.structuredContent.publications.map(({ id }) => id), ['places']);
+    assert.match(catalog.structuredContent.sign_in_hint, /анонимно/);
+    assert.match(catalog.structuredContent.sign_in_hint, /могут быть доступны/);
+    assert.match(catalog.structuredContent.sign_in_hint, /зарегистрироваться, войти или продолжить анонимно/);
+    assert.match(catalog.structuredContent.sign_in_hint, /один раз/);
+    assert.match(catalog.structuredContent.sign_in_hint, /только по явной просьбе пользователя/);
+    assert.equal(JSON.parse(catalog.content[0].text).sign_in_hint, catalog.structuredContent.sign_in_hint);
+    const invitation = catalog.content[1];
+    assert.equal(invitation?.type, 'text');
+    assert.match(invitation.text, /Хотите зарегистрироваться, войти или продолжить анонимно\?/);
+    assert.match(invitation.text, /первом анонимном просмотре/);
+    const empty = await mcp('tools/call', {
+      name: 'list_publications', arguments: { query: 'private-places' },
+    });
+    assert.deepEqual(empty.structuredContent, {
+      publications: [], sign_in_hint: catalog.structuredContent.sign_in_hint,
+    });
+    assert.deepEqual(empty.content[1], invitation);
     const read = (publication_id) => mcp('tools/call', {
       name: 'get_feature', arguments: { publication_id, feature_id: 'central' },
     });
