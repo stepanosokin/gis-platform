@@ -1,0 +1,23 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><title>Прототип входа из каталога</title>
+<style>body{font:18px system-ui;max-width:48rem;margin:4rem auto;padding:1rem}button,select{font:inherit;margin:.3rem;padding:.4rem}output{display:block;white-space:pre-line;background:#eef3f8;padding:1rem}</style>
+<h1>Вход из каталога</h1><p>Интерактивная модель для обсуждения. После HTTP 401 реальные CLI в эксперименте не дошли до OAuth. Здесь последующие события можно выбрать вручную.</p>
+<label>Публичный каталог <select id="size"><option>С публикацией</option><option>Пустой</option></select></label>
+<div id="actions"></div><output id="result" aria-live="polite"></output>
+<script>
+const labels=['Показать каталог','Продолжить анонимно','Запросить вход','Отменить вход','Подтвердить вход в клиенте (модель)','Сеанс истёк','Новый диалог'];
+let invited=false, signed=false, pending=false;
+function act(i){
+ let text='';
+ if(i===6){invited=false;signed=false;pending=false;text='Новый анонимный диалог.'}
+ if(i===0){text=(size.selectedIndex?'Публичных публикаций нет.':'Публичная публикация: places.')+(signed?' Доступна тестовая персональная публикация.':'');
+ if(!invited&&!signed){invited=true;text+=' Могут быть публикации с ограниченным доступом. Хотите зарегистрироваться, войти или продолжить анонимно?'}}
+ if(i===1){pending=false;invited=true;text='Можно продолжать чтение публичных данных.'}
+ if(i===2){pending=true;text='Наблюдавшийся результат: HTTP 401. Вызова OAuth со стороны клиента не обнаружено.'}
+ if(i===3){pending=false;text='Вход отменён.'}
+ if(i===4){signed=true;pending=false;act(0);return}
+ if(i===5){signed=false;pending=false;text='Сеанс истёк. Для приватного чтения нужен новый вход.'}
+ result.textContent=text+'\nСостояние: '+(signed?'выполнен вход':'анонимно')+(pending?', ожидается действие клиента':'');
+ [...actions.children].forEach((b,j)=>b.disabled=(j===4||j===3)?!pending:j===5?!signed:j===2?signed:false)
+}
+labels.forEach((s,i)=>{const b=document.createElement('button');b.textContent=s;b.onclick=()=>act(i);actions.append(b)});act(6);
+</script></html>
