@@ -288,7 +288,8 @@ async function openMap() {
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && access && Date.now() >= access.refreshAt) void refresh(access);
   });
-  function handleReadError(publication: WebMapPublication, currentView: number, error: unknown, recover: boolean) {
+  function handleReadError(publication: WebMapPublication, currentView: number, error: unknown,
+    recover: boolean, partial = false) {
     if (view !== currentView) return;
     const status = error instanceof ReadError || error instanceof maplibre.AJAXError ? error.status : undefined;
     if (access && !publicPublications.includes(publication)) {
@@ -305,7 +306,7 @@ async function openMap() {
         return;
       }
     }
-    showStatus('Не удалось загрузить ресурсы публикации.');
+    showStatus(partial ? 'Слой загружен не полностью.' : 'Не удалось загрузить ресурсы публикации.');
   }
   async function display(recover = true) {
     const currentView = ++view;
@@ -328,7 +329,8 @@ async function openMap() {
       const read = <T>(path: string, signal?: AbortSignal) => readJson<T>(publicationResource(path, publication),
         token(), signal);
       const reader = publication.protocol === 'features' || publication.protocol === 'dggs'
-        ? await makeVectorReader(publication, read) : undefined;
+        ? await makeVectorReader(publication, read, (path, signal) =>
+          readResource(publicationResource(path, publication), token(), signal)) : undefined;
       const mapImage = publication.protocol === 'maps' && publication.bbox &&
         await readMapImage(publication.url, publication.bbox, read, async (path) =>
           (await readResource(publicationResource(path, publication), token())).blob());
@@ -348,13 +350,13 @@ async function openMap() {
           if (reader || !failed) status.hidden = true;
         }
       };
-      const fail = (error: unknown) => {
+      const fail = (error: unknown, partial = false) => {
         failed = true;
-        handleReadError(publication, currentView, error, recover);
+        handleReadError(publication, currentView, error, recover, partial);
       };
       current.on('error', ({ error }) => fail(error));
       if (mapImage) current.once('load', () => drawMapImage(current, mapImage));
-      if (reader) drawVector(current, reader, detail, completed, fail);
+      if (reader) drawVector(current, reader, detail, () => showStatus('Загрузка объектов…'), completed, fail);
       else current.once('idle', completed);
     } catch (error) {
       handleReadError(publication, currentView, error, recover);

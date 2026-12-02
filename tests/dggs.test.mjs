@@ -120,15 +120,19 @@ test('pydggsapi serves H3 snapshots through the configured gateway', async (t) =
   const [lat, lon] = cellToLatLng(fixture.zero);
   const featureId = 'grid/reference';
   const featureRoot = (id) => `/pygeoapi/features/collections/${id}`;
+  const denseMapOnly = process.env.GIS_TEST_DGGS_MAP_ONLY === '1';
   platform.sources.reference = { type: 'geojson', path: 'reference.geojson' };
-  platform.features_limits = { default_items: 1, max_items: 2 };
+  platform.features_limits = denseMapOnly ? { default_items: 100, max_items: 100 } : { default_items: 1, max_items: 2 };
   await writeFile(join(directory, 'reference.geojson'), JSON.stringify({ type: 'FeatureCollection', features: [{
     type: 'Feature', id: 'grid/nearby', geometry: { type: 'Point', coordinates: [lon - 0.02, lat] },
     properties: { name: 'Nearby point' },
   }, {
     type: 'Feature', id: featureId, geometry: { type: 'Point', coordinates: [lon, lat] },
     properties: { name: 'Reference point' },
-  }] }));
+  }, ...Array.from({ length: denseMapOnly ? 999 : 0 }, (_, index) => ({
+    type: 'Feature', id: 'grid/dense/' + index, geometry: { type: 'Point', coordinates: [12.85, 45.85] },
+    properties: { label: 'Point ' + (index + 1) },
+  }))] }));
   platform.providers.features = { type: 'pygeoapi' };
   for (const access of ['public', 'registered', 'private']) {
     platform.publications[access + '-point'] = {
@@ -138,6 +142,42 @@ test('pydggsapi serves H3 snapshots through the configured gateway', async (t) =
   }
   const original = await plan();
   cli('config', 'apply', original.planId);
+  if (denseMapOnly) return t.test('Chrome draws Features and DGGS past the previous map limits',
+    tls ? { skip: 'Set GIS_TEST_DGGS_LOOPBACK_HTTP=1 for the local HTML in Chrome.' } : mapLibreBrowserOptions, async () => {
+      const template = await connectModernMcp(gateway)('tools/call', {
+        name: 'get_web_map_template', arguments: {
+          publication_ids: ['public-point', 'dense'], center: [12.35, 45.45], zoom: 7,
+        },
+      });
+      assert.notEqual(template.isError, true);
+      await inspectLocalWebMap({ html: template.content[0].text, gateway, results: directory,
+        name: 'local-map-with-dense-layers', color: [24, 122, 128],
+        async interact({ tab, findTab, until }) {
+          const { choose } = localMapActions(findTab);
+          await until(() => tab.evaluate("Boolean(document.querySelector('canvas'))"),
+            () => 'The local map did not create its canvas.');
+          await until(() => tab.evaluate(`import(${JSON.stringify(gateway + '/mcp/web-map/v1/maplibre-gl.mjs')}).then(({ Map }) => {
+            const getSource = Map.prototype.getSource;
+            Map.prototype.getSource = function (id) {
+              const source = getSource.call(this, id);
+              if (id === 'publication' && source) window.testMapSource = source;
+              return source;
+            };
+            return true;
+          })`, true), () => 'Could not observe the MapLibre source.');
+          const draw = async (id) => {
+            await tab.evaluate('window.testMapSource = undefined');
+            await choose(tab, id);
+            return until(() => tab.evaluate(`document.querySelector('#gis-map-status').hidden && window.testMapSource
+              ? window.testMapSource.getData().then(data => data.features.length) : false`, true),
+            () => 'The map did not finish drawing ' + id + ': ' + JSON.stringify(tab.responses));
+          };
+          const points = await draw('public-point');
+          const zones = await draw('dense');
+          assert.deepEqual({ points, zones }, { points: 1_001, zones: Object.keys(fixture.cells.dense).length });
+        },
+      });
+    });
   await t.test('Chrome reads public, registered and private Features and H3 publications from the same local map',
     tls ? { skip: 'Set GIS_TEST_DGGS_LOOPBACK_HTTP=1 for the local HTML in Chrome.' } : mapLibreBrowserOptions, async () => {
       const author = 'grids-admin@example.test';

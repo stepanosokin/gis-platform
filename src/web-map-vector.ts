@@ -3,6 +3,7 @@ import type { GeoJSONSource, Map as MapLibreMap, StyleSpecification } from 'mapl
 import type { WebMapPublication } from './web-map-contract.js';
 
 type Read = <T>(path: string, signal?: AbortSignal) => Promise<T>;
+type ReadResponse = (path: string, signal: AbortSignal) => Promise<Response>;
 type Bounds = [number, number, number, number];
 
 const vectorLayers = ['area', 'edge', 'point'];
@@ -35,7 +36,7 @@ function windows(map: MapLibreMap): Bounds[] {
 }
 
 type VectorReader = {
-  features(bounds: Bounds, signal: AbortSignal): Promise<Feature[]>;
+  features(bounds: Bounds, signal: AbortSignal): AsyncIterable<Feature[]>;
   details(feature: Feature, signal: AbortSignal): Promise<unknown>;
 };
 
@@ -45,21 +46,24 @@ async function featuresReader(root: string, read: Read): Promise<VectorReader> {
   const items = new URL(root + '/items');
   await read(root + '?f=json');
   return {
-    async features(bounds, signal) {
+    async *features(bounds, signal) {
       const firstPage = new URL(items);
       firstPage.search = new URLSearchParams({ f: 'json', bbox: bounds.join(',') }).toString();
-      const features: Feature[] = [];
       const visited = new Set<string>();
       let next: URL | undefined = firstPage;
-      while (next && visited.size < 10 && features.length < 1000 && !visited.has(next.href)) {
+      while (next) {
+        signal.throwIfAborted();
+        if (visited.has(next.href)) throw new Error('Ссылка на страницу Features повторяется.');
         visited.add(next.href);
         const page: FeaturePage = await read(next.href, signal);
-        features.push(...page.features.slice(0, 1000 - features.length));
+        yield page.features;
         const link: string | undefined = page.links?.find(({ rel }) => rel === 'next')?.href;
         const address: URL | undefined = link ? new URL(link, next) : undefined;
-        next = address?.origin === items.origin && address.pathname === items.pathname ? address : undefined;
+        if (address && (address.origin !== items.origin || address.pathname !== items.pathname)) {
+          throw new Error('Ссылка на страницу Features ведёт за пределы коллекции.');
+        }
+        next = address;
       }
-      return features;
     },
     async details(feature, signal) {
       if (feature.id === undefined) return feature.properties;
@@ -69,22 +73,69 @@ async function featuresReader(root: string, read: Read): Promise<VectorReader> {
   };
 }
 
-async function dggsReader(root: string, read: Read): Promise<VectorReader> {
+function splitBounds([west, south, east, north]: Bounds): [Bounds, Bounds] {
+  if (east - west >= north - south) {
+    const middle = (west + east) / 2;
+    if (middle > west && middle < east) return [[west, south, middle, north], [middle, south, east, north]];
+  } else {
+    const middle = (south + north) / 2;
+    if (middle > south && middle < north) return [[west, south, east, middle], [west, middle, east, north]];
+  }
+  throw new Error('Не удалось разделить область DGGS.');
+}
+
+async function dggsReader(root: string, read: Read, readResponse: ReadResponse): Promise<VectorReader> {
   const systems = root + '/dggs';
   const system = systems + '/h3';
   const zones = system + '/zones';
-  await read(root);
+  const { extent } = await read<{ extent?: { spatial?: { bbox?: Bounds[] } } }>(root);
+  const coverage = extent?.spatial?.bbox?.[0];
   const list = await read<{ dggrs: { id: string }[] }>(systems);
   const { maxRefinementLevel: resolution } = await read<{ maxRefinementLevel: number }>(system);
   if (!list.dggrs.some(({ id }) => id === 'h3') || !Number.isInteger(resolution) || resolution < 0 || resolution > 15) {
     throw new Error('В описании публикации отсутствует поддерживаемая система DGGS.');
   }
+  const limit = 1000;
+  // A finer H3 level has about seven times as many cells in the same area.
+  // Bound the initial window before the provider enumerates candidates.
+  const maxSpan = Math.min(90, 1800 / 7 ** (resolution / 2));
   return {
-    async features(bounds, signal) {
-      const query = new URLSearchParams({ bbox: bounds.join(','), 'zone-level': String(resolution),
-        'compact-zones': 'false', geometry: 'zone-region', f: 'geojson' });
-      const { features } = await read<FeatureCollection>(zones + '?' + query, signal);
-      return features.map((feature) => ({ ...feature, id: feature.properties?.zoneId }));
+    async *features(bounds, signal) {
+      const [west, south, east, north] = bounds;
+      const window: Bounds = coverage?.length === 4 && coverage.every(Number.isFinite)
+        ? [Math.max(west, coverage[0]), Math.max(south, coverage[1]),
+          Math.min(east, coverage[2]), Math.min(north, coverage[3])]
+        : bounds;
+      if (window[0] >= window[2] || window[1] >= window[3]) return;
+      const pending = [window];
+      while (pending.length) {
+        signal.throwIfAborted();
+        const window = pending.pop()!;
+        const [west, south, east, north] = window;
+        if (Math.max(east - west, north - south) > maxSpan) {
+          pending.push(...splitBounds(window));
+          continue;
+        }
+        const query = new URLSearchParams({ bbox: window.join(','), 'zone-level': String(resolution),
+          'compact-zones': 'false', limit: String(limit) });
+        // Native JSON limits the matched IDs. GeoJSON limits the candidates before matching them.
+        const response = await readResponse(zones + '?' + query, signal);
+        if (response.status === 204) continue;
+        const { zones: ids }: { zones: string[] } = await response.json();
+        if (!ids.length) continue;
+        if (ids.length < limit) {
+          query.set('f', 'geojson');
+          query.set('geometry', 'zone-region');
+          const result = await read<FeatureCollection>(zones + '?' + query, signal);
+          const features = result.features.map((feature) => ({ ...feature, id: feature.properties?.zoneId }));
+          const actualIds = new Set(features.map(({ id }) => id));
+          if (ids.every((id) => actualIds.has(id))) {
+            yield features;
+            continue;
+          }
+        }
+        pending.push(...splitBounds(window));
+      }
     },
     async details(feature, signal) {
       const id = feature.id;
@@ -97,16 +148,17 @@ async function dggsReader(root: string, read: Read): Promise<VectorReader> {
   };
 }
 
-export async function makeVectorReader(publication: WebMapPublication, read: Read) {
+export async function makeVectorReader(publication: WebMapPublication, read: Read, readResponse: ReadResponse) {
   const root = publication.url.replace(/\/$/, '');
-  return publication.protocol === 'features' ? featuresReader(root, read) : dggsReader(root, read);
+  return publication.protocol === 'features' ? featuresReader(root, read) : dggsReader(root, read, readResponse);
 }
 
 export function drawVector(map: MapLibreMap, reader: VectorReader, detail: HTMLElement,
-  completed: () => void, failed: (error: unknown) => void) {
+  loading: () => void, completed: () => void, failed: (error: unknown, partial?: boolean) => void) {
   let pending: AbortController | undefined;
   let selected: AbortController | undefined;
-  let visibleFeatures: Feature[] = [];
+  const visibleFeatures = new Map<number, Feature>();
+  let renderId = 0;
   const clearDetail = () => {
     selected?.abort();
     detail.hidden = true;
@@ -116,28 +168,32 @@ export function drawVector(map: MapLibreMap, reader: VectorReader, detail: HTMLE
     pending?.abort();
     clearDetail();
     const { signal } = pending = new AbortController();
+    loading();
+    visibleFeatures.clear();
+    const seen = new Set<Feature['id']>();
     try {
-      const pages = await Promise.all(windows(map).map((bounds) => reader.features(bounds, signal)));
-      if (signal.aborted) return;
-      const seen = new Set<Feature['id']>();
-      const features = pages.flat().filter(({ id }) => {
-        if (id === undefined) return true;
-        if (seen.has(id)) return false;
-        seen.add(id);
-        return true;
-      });
-      // MapLibre serializes GeoJSON IDs into its vector tiles. Render numeric indexes and retain the original IDs.
-      visibleFeatures = [];
-      map.getSource<GeoJSONSource>('publication')!.setData({
-        type: 'FeatureCollection', features: features.map((feature, index) => ({ ...feature, id: index + 1 })),
-      });
-      map.once('idle', () => {
-        if (signal.aborted) return;
-        visibleFeatures = features;
-        completed();
-      });
+      const source = map.getSource<GeoJSONSource>('publication')!;
+      await source.setData({ type: 'FeatureCollection', features: [] });
+      for (const bounds of windows(map)) {
+        for await (const batch of reader.features(bounds, signal)) {
+          if (signal.aborted) return;
+          const add: Feature[] = [];
+          for (const feature of batch) {
+            if (feature.id !== undefined) {
+              if (seen.has(feature.id)) continue;
+              seen.add(feature.id);
+            }
+            // Stale rendered tiles must not resolve to features from a new view.
+            const id = ++renderId;
+            visibleFeatures.set(id, feature);
+            add.push({ ...feature, id });
+          }
+          if (add.length) await source.updateData({ add });
+        }
+      }
+      if (!signal.aborted) completed();
     } catch (error) {
-      if (!signal.aborted) failed(error);
+      if (!signal.aborted) failed(error, visibleFeatures.size > 0);
     }
   }
   map.once('load', () => {
@@ -147,8 +203,8 @@ export function drawVector(map: MapLibreMap, reader: VectorReader, detail: HTMLE
   map.on('remove', () => { pending?.abort(); clearDetail(); });
   map.on('click', async ({ point }) => {
     clearDetail();
-    const index = map.queryRenderedFeatures(point, { layers: vectorLayers })[0]?.id;
-    const feature = typeof index === 'number' ? visibleFeatures[index - 1] : undefined;
+    const id = map.queryRenderedFeatures(point, { layers: vectorLayers })[0]?.id;
+    const feature = typeof id === 'number' ? visibleFeatures.get(id) : undefined;
     if (!feature) return;
     const { signal } = selected = new AbortController();
     try {
@@ -158,7 +214,6 @@ export function drawVector(map: MapLibreMap, reader: VectorReader, detail: HTMLE
       content.textContent = JSON.stringify(value, null, 2);
       detail.replaceChildren(content);
       detail.hidden = false;
-      completed();
     } catch (error) {
       if (!signal.aborted) failed(error);
     }

@@ -148,9 +148,9 @@ export async function inspectLocalWebMap({ html, gateway, results, name = 'publi
         get requests() {
           return [...requests.values()].filter(({ path }) => path);
         },
-        async evaluate(expression) {
+        async evaluate(expression, awaitPromise = false) {
           const { result, exceptionDetails } = await command('Runtime.evaluate',
-            { expression, returnByValue: true, userGesture: true }, sessionId);
+            { expression, awaitPromise, returnByValue: true, userGesture: true }, sessionId);
           assert.equal(exceptionDetails, undefined, 'Chrome could not evaluate test interaction.');
           return result.value;
         },
