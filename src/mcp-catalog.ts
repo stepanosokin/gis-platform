@@ -50,13 +50,15 @@ function readCursor(cursor: string) {
 }
 
 export function registerCatalogTools(server: McpServer, publications: McpConfiguration['publications'],
-  reading: Parameters<typeof publicationTools>[1], { confirmation, offerSignIn }: {
-    confirmation?: string; offerSignIn: boolean;
+  reading: Parameters<typeof publicationTools>[1], { confirmation, signInGuidance }: {
+    confirmation?: string; signInGuidance?: string;
   }) {
-  const signInHint = offerSignIn ? {
-    sign_in_hint: 'Каталог открыт анонимно. ' + anonymousCatalogGuidance,
+  const signInHint = signInGuidance ? {
+    sign_in_hint: `Каталог открыт анонимно. ${anonymousCatalogGuidance}\n\n${signInGuidance}`,
   } : {};
-  const invitation = offerSignIn ? anonymousCatalogInvitation : undefined;
+  const invitation = signInGuidance
+    ? `${anonymousCatalogInvitation}\n\nПосле согласия пользователя используй порядок входа из sign_in_hint для этого подключения.`
+    : undefined;
   server.registerTool('list_publications', {
     description: 'Найти доступные публикации по названию, протоколу, экземпляру или инструменту MCP. ' +
       'Если результат содержит sign_in_hint, при первом анонимном просмотре в диалоге покажи приглашение ' +

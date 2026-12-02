@@ -5,6 +5,7 @@ import { readFeaturesConfig } from './config.js';
 import type { ActiveState } from './configuration-state.js';
 import { canonicalValue, operationInputSchema } from './mcp-adapter-contract.js';
 import { adapterOperations } from './mcp-adapter.js';
+import { mcpLoginTool } from './mcp-auth-contract.js';
 import { mcpPublications, publicationTools, type McpConfiguration } from './mcp-config.js';
 import { supportsWebMap, webMapTemplateTool } from './web-map-contract.js';
 
@@ -64,9 +65,15 @@ export function webMapPublications(settings: RuntimeSettings) {
 }
 
 export function webMapTemplatePublications(settings: RuntimeSettings, visible: McpConfiguration['publications']) {
-  // An archived custom adapter can predate the reserved tool name.
+  // Keep the existing adapter operation for callers who can see it.
   return visible.some(({ operations }) => operations?.some(({ name }) => name === webMapTemplateTool))
     ? [] : visible.filter(({ protocol }) => settings.webMaps && supportsWebMap(protocol));
+}
+
+export function signInResource(settings: RuntimeSettings, visible: McpConfiguration['publications']) {
+  // An archived custom adapter can predate the reserved tool name.
+  return visible.some(({ operations }) => operations?.some(({ name }) => name === mcpLoginTool))
+    ? null : settings.resource;
 }
 
 export function toolRegistryFingerprint(settings: RuntimeSettings, authInfo?: AuthInfo) {
@@ -74,6 +81,7 @@ export function toolRegistryFingerprint(settings: RuntimeSettings, authInfo?: Au
   const builtIn = [...new Set([
     ...visible.flatMap(({ protocol }) => publicationTools(protocol, settings.reading)),
     ...(webMapTemplatePublications(settings, visible).length ? [webMapTemplateTool] : []),
+    ...(signInResource(settings, visible) ? [mcpLoginTool] : []),
   ])].sort();
   const adapters = [...adapterOperations(visible).entries()].map(([name, entries]) => {
     const { operation } = entries[0]!;

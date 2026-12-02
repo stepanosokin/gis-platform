@@ -11,7 +11,9 @@ import { registerMartinTools } from './mcp-martin.js';
 import { registerDggsTools } from './mcp-dggs.js';
 import { registerAdapterTools } from './mcp-adapter.js';
 import { mcpBearerToken, mcpIdentityPath, mcpProtectedResource, mcpReadScope } from './mcp-auth-contract.js';
-import { readRuntimeSettings, visiblePublications, webMapTemplatePublications, type RuntimeSettings } from './mcp-runtime.js';
+import { readRuntimeSettings, signInResource, visiblePublications, webMapTemplatePublications,
+  type RuntimeSettings } from './mcp-runtime.js';
+import { registerMcpSignIn, signInCatalogGuidance, signInRequestPrompt } from './mcp-sign-in.js';
 import { legacyToolChangeStream, limitToolStreams, toolChanges, type ToolAudience } from './mcp-notifications.js';
 import { registerWebMapRoutes, registerWebMapTemplate } from './web-map.js';
 
@@ -44,19 +46,22 @@ const handler = createMcpHandler(async ({ era, authInfo, requestInfo }) => {
   const { settings } = audienceContext.getStore()!;
   const { reading, featuresLimits } = settings;
   const featureResourceAuthority = settings.featureResources ? new URL(settings.origin).host : undefined;
+  const visible = visiblePublications(settings, authInfo);
+  const signIn = signInResource(settings, visible);
   const server = new McpServer({ name: 'GIS Platform', version: '0.1.0' }, {
     capabilities: { tools: { ...(settings.revision && { listChanged: true }) },
       ...(featureResourceAuthority && { resources: { listChanged: false } }) },
     supportedProtocolVersions: era === 'legacy' ? [legacyVersion] : supportedVersions,
-    ...(settings.resource && { instructions: catalogInstructions }),
+    ...(settings.resource && { instructions: signIn ? `${catalogInstructions} ${signInRequestPrompt}` : catalogInstructions }),
   });
-  const visible = visiblePublications(settings, authInfo);
   const features = visible.filter(({ protocol }) => protocol === 'features');
   const proof = authInfo?.extra?.confirmation;
   const confirmation = typeof proof === 'string' ? proof : undefined;
   registerCatalogTools(server, visible, reading, {
-    confirmation, offerSignIn: settings.resource !== null && authInfo === undefined,
+    confirmation,
+    signInGuidance: settings.resource && !authInfo ? signInCatalogGuidance(settings.resource, !!signIn) : undefined,
   });
+  if (signIn) registerMcpSignIn(server, signIn, authInfo !== undefined);
   const webMaps = webMapTemplatePublications(settings, visible);
   if (webMaps.length) registerWebMapTemplate(server, webMaps, settings.origin);
   if (featureResourceAuthority) registerFeatureResources(server, features, featureResourceAuthority, confirmation);

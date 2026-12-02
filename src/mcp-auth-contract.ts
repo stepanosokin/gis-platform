@@ -4,6 +4,7 @@ export const mcpAuthorizePath = '/account/oauth/authorize';
 export const mcpTokenPath = '/api/auth/oauth/token';
 export const mcpRevokePath = '/api/auth/oauth/revoke';
 export const mcpReadScope = 'mcp:read';
+export const mcpLoginTool = 'request_login';
 export const mcpIdentityPath = '/internal/mcp/identity';
 export const mcpIdentityHeader = 'X-GIS-MCP-Identity';
 export const mcpLocalClient = 'gis-platform-local';

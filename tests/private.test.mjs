@@ -504,6 +504,18 @@ test('MCP Features checks both versions for current access again when a cursor i
 });
 
 test('MCP OAuth lets a browser-confirmed user read with current permissions on both versions', async () => {
+  const anonymousClients = [await connectMcp(gateway), connectModernMcp(gateway)];
+  for (const mcp of anonymousClients) {
+    const request = await mcp('tools/call', { name: 'request_login' });
+    assert.deepEqual(request.structuredContent, {
+      status: 'sign_in_required',
+      resource: `${gateway}/mcp`,
+      issuer: gateway,
+    });
+    assert.match(request.content[0].text, /повтори исходный запрос с теми же параметрами/i);
+    assert.match(request.content[0].text, /после согласия/i);
+    assert.deepEqual(JSON.parse(request.content[1].text), request.structuredContent);
+  }
   const flow = await startMcpAuthorization(`${gateway}/mcp`, callback);
   const begin = await request(flow.authorizationUrl);
   assert.equal(begin.status, 200);
@@ -552,6 +564,12 @@ test('MCP OAuth lets a browser-confirmed user read with current permissions on b
   const catalog = async (mcp) => (await mcp('tools/call', { name: 'list_publications' })).structuredContent;
   const ids = ({ publications }) => publications.map(({ id }) => id);
   for (const mcp of clients) {
+    const request = await mcp('tools/call', { name: 'request_login' });
+    assert.deepEqual(request.structuredContent, {
+      status: 'signed_in',
+      resource: `${gateway}/mcp`,
+      issuer: gateway,
+    });
     const signedInResult = await mcp('tools/call', { name: 'list_publications' });
     const signedIn = signedInResult.structuredContent;
     assert.deepEqual(ids(signedIn), ['places', 'registered-places']);
@@ -662,6 +680,11 @@ test('anonymous MCP hides a configured private publication from the catalog and 
     assert.match(catalog.structuredContent.sign_in_hint, /зарегистрироваться, войти или продолжить анонимно/);
     assert.match(catalog.structuredContent.sign_in_hint, /один раз/);
     assert.match(catalog.structuredContent.sign_in_hint, /только по явной просьбе пользователя/);
+    assert.match(catalog.structuredContent.sign_in_hint, /если request_login недоступен/i);
+    assert.ok(catalog.structuredContent.sign_in_hint.includes(`MCP ${gateway}/mcp`));
+    assert.ok(catalog.structuredContent.sign_in_hint.includes(`сайт GIS Platform ${gateway}`));
+    assert.match(catalog.structuredContent.sign_in_hint, /OpenCode Desktop.*сам запусти штатную операцию mcp auth/);
+    assert.match(catalog.structuredContent.sign_in_hint, /Codex.*штатное действие входа/);
     assert.equal(JSON.parse(catalog.content[0].text).sign_in_hint, catalog.structuredContent.sign_in_hint);
     const invitation = catalog.content[1];
     assert.equal(invitation?.type, 'text');
