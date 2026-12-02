@@ -1,8 +1,9 @@
 import { z } from 'zod';
 import { mcpLocalClient } from './mcp-auth-contract.js';
 
+const codexMetadataUrl = 'https://chatgpt.com/oauth/codex/client.json';
 const metadataUrls = new Set([
-  'https://chatgpt.com/oauth/codex/client.json',
+  codexMetadataUrl,
   'https://opencode.ai/oauth/opencode/client.json',
 ]);
 const maximumDocumentBytes = 16_384;
@@ -10,7 +11,7 @@ const loopbackPattern = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::([1-9][0-
 const documentSchema = z.object({
   client_id: z.string(),
   client_name: z.string().trim().min(1),
-  redirect_uris: z.array(z.string()).min(1),
+  redirect_uris: z.array(z.url()).min(1),
   token_endpoint_auth_method: z.literal('none'),
 });
 
@@ -24,6 +25,12 @@ function loopbackWithoutPort(uri: string) {
   const [, host, port, path] = match;
   if (Number(port) > 65535 || !URL.canParse(uri) || new URL(uri).pathname !== path) return undefined;
   return `http://${host}${path}`;
+}
+
+function documentedRedirects(document: unknown, clientId: string) {
+  const parsed = documentSchema.parse(document);
+  if (parsed.client_id !== clientId) throw new Error('MCP client metadata identity does not match.');
+  return new Set(parsed.redirect_uris.map(loopbackWithoutPort).filter(uri => uri !== undefined));
 }
 
 function cacheUntil(headers: Headers) {
@@ -56,7 +63,8 @@ async function readDocument(response: Response) {
       if (bytes > maximumDocumentBytes) throw new Error('MCP client metadata is too large.');
       chunks.push(chunk.value);
     }
-    return documentSchema.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    const document: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    return document;
   } finally {
     await body.cancel();
   }
@@ -74,9 +82,7 @@ export function createMcpClientMetadata() {
         const response = await fetch(clientId, {
           headers: { Accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(4_000),
         });
-        const doc = await readDocument(response);
-        if (doc.client_id !== clientId) throw new Error('MCP client metadata identity does not match.');
-        return { redirects: new Set(doc.redirect_uris.map(loopbackWithoutPort).filter(uri => uri !== undefined)),
+        return { redirects: documentedRedirects(await readDocument(response), clientId),
           expiresAt: cacheUntil(response.headers) };
       })().then(({ redirects, expiresAt }) => {
         entry.expiresAt = expiresAt;
@@ -99,6 +105,10 @@ export function createMcpClientMetadata() {
       }
       const loopback = loopbackWithoutPort(redirect);
       if (!loopback || !metadataUrls.has(clientId)) return false;
+      if (clientId === codexMetadataUrl) {
+        const { default: document } = await import('./codex-client-metadata.json', { with: { type: 'json' } });
+        return documentedRedirects(document, clientId).has(loopback);
+      }
       return (await readRedirects(clientId)).has(loopback);
     },
   };

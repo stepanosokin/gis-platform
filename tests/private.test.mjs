@@ -197,10 +197,8 @@ test('MCP OAuth validates the identity and callback policy in each CIMD document
   const fetchHttp = globalThis.fetch;
   const metadata = (id, redirects) => ({ client_id: id, client_name: 'Local test client',
     token_endpoint_auth_method: 'none', redirect_uris: redirects });
-  const load = t.mock.method(globalThis, 'fetch', async (id) => Response.json(id === codexMetadata
-    ? metadata(codexMetadata, ['http://127.0.0.1/callback', 'http://localhost/callback'])
-    : metadata(codexMetadata, ['http://127.0.0.1/mcp/oauth/callback']),
-  { headers: { 'Cache-Control': 'max-age=300' } }));
+  const load = t.mock.method(globalThis, 'fetch', async () => Response.json(
+    metadata(codexMetadata, ['http://127.0.0.1/mcp/oauth/callback'])));
   async function check(id, redirect, status, title) {
     const url = new URL('/account/oauth/authorize', origin);
     url.search = new URLSearchParams({ client_id: id, redirect_uri: redirect, response_type: 'code', resource,
@@ -215,26 +213,42 @@ test('MCP OAuth validates the identity and callback policy in each CIMD document
   await check(codexMetadata, callback, 200, 'Sign in to authorize MCP');
   await check(codexMetadata, 'http://localhost:55002/callback', 200, 'Sign in to authorize MCP');
   await check(codexMetadata, 'http://127.0.0.1:55003/mcp/oauth/callback', 400, 'Invalid OAuth client or callback');
-  assert.equal(load.mock.callCount(), 1);
+  assert.equal(load.mock.callCount(), 0);
   await check(openCodeMetadata, 'http://127.0.0.1:55003/mcp/oauth/callback', 503, 'MCP client metadata is unavailable');
-  load.mock.mockImplementation(async () => Response.json(metadata(openCodeMetadata, ['http://127.0.0.1/mcp/oauth/callback'])));
+  load.mock.mockImplementation(async () => Response.json(
+    metadata(openCodeMetadata, ['http://127.0.0.1/mcp/oauth/callback', 'not-a-uri'])));
+  await check(openCodeMetadata, 'http://127.0.0.1:55003/mcp/oauth/callback', 503, 'MCP client metadata is unavailable');
+  load.mock.mockImplementation(async () => Response.json(
+    metadata(openCodeMetadata, ['http://127.0.0.1/mcp/oauth/callback']),
+    { headers: { 'Cache-Control': 'max-age=300' } }));
   await check(openCodeMetadata, 'http://127.0.0.1:55003/mcp/oauth/callback', 200, 'Sign in to authorize MCP');
+  await check(openCodeMetadata, 'http://127.0.0.1:55004/mcp/oauth/callback', 200, 'Sign in to authorize MCP');
+  assert.equal(load.mock.callCount(), 3);
 });
 
-test('MCP OAuth accepts documented callback ports and binds grants to the CIMD client', {
-  skip: process.env.GIS_TEST_MCP_CIMD === '1' ? false : 'Set GIS_TEST_MCP_CIMD=1 to fetch the official client metadata.',
-}, async () => {
+test('MCP OAuth accepts documented callback ports and binds grants to the CIMD client', async (t) => {
+  const hosts = compose('exec', '-T', 'access', 'cat', '/etc/hosts');
+  const setHosts = (contents) => compose('exec', '-T', 'access', 'node', '-e',
+    "require('node:fs').writeFileSync('/etc/hosts', process.argv[1])", contents);
+  setHosts(`${hosts}\n127.0.0.1 chatgpt.com\n`);
+  t.after(() => setHosts(`${hosts}\n`));
+
   const email = 'mcp-cimd@example.test';
   await register(email, password);
   const cookie = await signIn(email, password);
   const resource = `${gateway}/mcp`;
   const verifier = randomBytes(32).toString('base64url');
   const challenge = createHash('sha256').update(verifier).digest('base64url');
-  for (const [clientId, otherClient, redirect] of [
+  const codexCallbacks = [
     [codexMetadata, openCodeMetadata, 'http://127.0.0.1:51839/callback'],
+    [codexMetadata, openCodeMetadata, 'http://localhost:53805/callback'],
+  ];
+  const openCodeCallbacks = [
     [openCodeMetadata, codexMetadata, 'http://127.0.0.1:61927/callback'],
     [openCodeMetadata, codexMetadata, 'http://localhost:53805/callback'],
-  ]) {
+  ];
+  const callbacks = process.env.GIS_TEST_MCP_CIMD === '1' ? [...codexCallbacks, ...openCodeCallbacks] : codexCallbacks;
+  for (const [clientId, otherClient, redirect] of callbacks) {
     const url = new URL('/account/oauth/authorize', gateway);
     url.search = new URLSearchParams({ client_id: clientId, redirect_uri: redirect, response_type: 'code',
       resource, code_challenge_method: 'S256', code_challenge: challenge, state: 'cimd-flow' });
@@ -276,7 +290,7 @@ test('MCP OAuth accepts documented callback ports and binds grants to the CIMD c
     const valid = await exchange();
     assert.equal(valid.status, 200);
     const pair = await valid.json();
-    await assertMcpStatus(pair.access_token, 200);
+    await assertMcpStatus(pair.access_token, 200, 'registered-places');
     const wrongRefresh = await refreshMcp(pair.refresh_token, { client_id: otherClient });
     assert.equal(wrongRefresh.status, 400);
     assert.equal((await wrongRefresh.json()).error, 'invalid_grant');
