@@ -65,13 +65,13 @@ export function webMapPublications(settings: RuntimeSettings) {
 }
 
 export function webMapTemplatePublications(settings: RuntimeSettings, visible: McpConfiguration['publications']) {
-  // Keep the existing adapter operation for callers who can see it.
+  // An archived custom adapter can predate the reserved tool name.
   return visible.some(({ operations }) => operations?.some(({ name }) => name === webMapTemplateTool))
     ? [] : visible.filter(({ protocol }) => settings.webMaps && supportsWebMap(protocol));
 }
 
 export function signInResource(settings: RuntimeSettings, visible: McpConfiguration['publications']) {
-  // An archived custom adapter can predate the reserved tool name.
+  // Keep the existing adapter operation for callers who can see it.
   return visible.some(({ operations }) => operations?.some(({ name }) => name === mcpLoginTool))
     ? null : settings.resource;
 }
