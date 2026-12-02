@@ -58,8 +58,8 @@ function readCursor(cursor: string) {
 }
 
 export function registerCatalogTools(server: McpServer, publications: McpConfiguration['publications'],
-  reading: Parameters<typeof publicationTools>[1], { confirmation, signInGuidance, registrationUrl }: {
-    confirmation?: string; signInGuidance?: string; registrationUrl?: string;
+  reading: Parameters<typeof publicationTools>[1], { confirmation, signInGuidance, catalogLoginGuidance, registrationUrl }: {
+    confirmation?: string; signInGuidance?: string; catalogLoginGuidance?: string; registrationUrl?: string;
   }) {
   const registrationGuidance = registrationUrl
     ? `После выбора «Зарегистрироваться» предложи открыть ${registrationUrl} в браузере, создать учётную запись ` +
@@ -73,7 +73,9 @@ export function registerCatalogTools(server: McpServer, publications: McpConfigu
       registrationGuidance, signInGuidance].filter(Boolean).join('\n\n'),
   } : {};
   const invitation = signInGuidance
-    ? `${anonymousCatalogInvitation(!!registrationUrl)}\n\nПосле выбора пользователя используй указания из sign_in_hint.`
+    ? [anonymousCatalogInvitation(!!registrationUrl),
+      catalogLoginGuidance && `При первом анонимном просмотре добавь эту подсказку к приглашению. ${catalogLoginGuidance}`,
+      'После выбора пользователя используй указания из sign_in_hint.'].filter(Boolean).join('\n\n')
     : undefined;
   server.registerTool('list_publications', {
     description: 'Найти доступные публикации по названию, протоколу, экземпляру или инструменту MCP. ' +

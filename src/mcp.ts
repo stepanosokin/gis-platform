@@ -13,7 +13,7 @@ import { registerAdapterTools } from './mcp-adapter.js';
 import { mcpBearerToken, mcpIdentityPath, mcpProtectedResource, mcpReadScope } from './mcp-auth-contract.js';
 import { readRuntimeSettings, signInResource, visiblePublications, webMapTemplatePublications,
   type RuntimeSettings } from './mcp-runtime.js';
-import { registerMcpSignIn, signInCatalogGuidance, signInRequestPrompt } from './mcp-sign-in.js';
+import { codexCliLoginGuidance, registerMcpSignIn, signInCatalogGuidance, signInRequestPrompt } from './mcp-sign-in.js';
 import { legacyToolChangeStream, limitToolStreams, toolChanges, type ToolAudience } from './mcp-notifications.js';
 import { registerWebMapRoutes, registerWebMapTemplate } from './web-map.js';
 
@@ -63,6 +63,7 @@ const handler = createMcpHandler(async ({ era, authInfo, requestInfo }) => {
   registerCatalogTools(server, visible, reading, {
     confirmation,
     signInGuidance: settings.resource && !authInfo ? signInCatalogGuidance(settings.resource, !!signIn) : undefined,
+    catalogLoginGuidance: settings.resource && !authInfo ? codexCliLoginGuidance(settings.resource) : undefined,
     registrationUrl,
   });
   if (signIn) registerMcpSignIn(server, signIn, authInfo !== undefined);
