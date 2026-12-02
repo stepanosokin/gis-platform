@@ -482,6 +482,61 @@ test('MCP OAuth revocation, blocking and password reset end protected reads on b
   assert.equal((await (await refreshMcp(reset.refresh_token)).json()).error, 'invalid_grant');
 });
 
+test('MCP OAuth lets a reader continue publicly after cancellation and reauthorize on the same connection', async () => {
+  const email = 'mcp-resume@example.test';
+  const original = featureCall('private-places');
+  const unknown = featureCall('unknown-places');
+  await register(email, password);
+  const cookie = await signIn(email, password);
+  const unauthorized = await startMcpAuthorization(`${gateway}/mcp`, callback);
+  const denied = await authorizeMcp(unauthorized.authorizationUrl, cookie, { decision: 'deny' });
+  assert.equal(denied.status, 303);
+  const deniedCallback = new URL(denied.headers.get('Location'));
+  assert.equal(deniedCallback.searchParams.get('error'), 'access_denied');
+  assert.equal(deniedCallback.searchParams.has('code'), false);
+
+  const anonymousReaders = [await connectMcp(gateway), connectModernMcp(gateway)];
+  for (const reader of anonymousReaders) {
+    const catalog = await reader('tools/call', { name: 'list_publications' });
+    assert.deepEqual(catalog.structuredContent.publications.map(({ id }) => id), ['places']);
+    assert.match(catalog.structuredContent.sign_in_hint, /после отмены входа/i);
+    assert.match(catalog.structuredContent.sign_in_hint, /только по явной просьбе пользователя/i);
+    assert.match(catalog.structuredContent.sign_in_hint, /отказ.*разрешени.*оболочк/i);
+    const login = await reader('tools/call', { name: 'request_login' });
+    assert.match(login.content[0].text, /публичн.*чтение/i);
+    assert.match(login.content[0].text, /invalid_token/);
+    assert.equal(login.structuredContent.resource, `${gateway}/mcp`);
+    const observed = JSON.stringify({ catalog, login });
+    for (const secret of [password, deniedCallback.href]) assert.equal(observed.includes(secret), false);
+    assert.deepEqual(await reader('tools/call', original), await reader('tools/call', unknown));
+    assert.equal((await reader('tools/call', featureCall('places'))).structuredContent.id, 'central');
+  }
+
+  cli(['access', 'grant', 'private-places', '--email', email]);
+  const initial = await mcpConsent(cookie);
+  await assertMcpStatus(initial.access_token, 200, 'private-places');
+  assert.equal((await request('/api/auth/oauth/revoke', { method: 'POST',
+    body: new URLSearchParams({ client_id: 'gis-platform-local', token: initial.refresh_token }),
+  })).status, 200);
+  await assertMcpStatus(initial.access_token, 401, 'private-places');
+  await assertMcpStatus(initial.access_token, 401, 'places');
+  assert.equal((await (await refreshMcp(initial.refresh_token)).json()).error, 'invalid_grant');
+
+  cli(['access', 'revoke', 'private-places', '--email', email]);
+  const renewed = await mcpConsent(cookie);
+  const headers = bearer(renewed.access_token).headers;
+  for (const reader of [await connectMcp(gateway, headers), connectModernMcp(gateway, headers)]) {
+    assert.equal((await reader('tools/call', featureCall('places'))).structuredContent.id, 'central');
+    const inaccessible = await reader('tools/call', original);
+    assert.equal(inaccessible.isError, true);
+    assert.deepEqual(inaccessible, await reader('tools/call', unknown));
+    const observed = JSON.stringify(inaccessible);
+    for (const secret of [initial.access_token, initial.refresh_token, renewed.access_token, renewed.refresh_token]) {
+      assert.equal(observed.includes(secret), false);
+    }
+  }
+});
+
 test('MCP Features checks both versions for current access again when a cursor is used', async () => {
   const email = 'mcp-features-cursor@example.test';
   const pair = await mcpGrant(email);
