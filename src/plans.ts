@@ -39,7 +39,7 @@ const stateDirectory = resolve(process.env.GIS_STATE_DIR ??
 const legacyActiveFile = join(stateDirectory, 'active.json');
 const activeFile = join(stateDirectory, 'status', 'active.json');
 const planDirectory = (planId: string) => join(stateDirectory, 'plans', planId);
-const gatewayRevision = 24;
+const gatewayRevision = 25;
 
 function missing(error: unknown) {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT';
@@ -153,37 +153,21 @@ function postgisLocation(config: FeaturesConfig, publication: Publication) {
     : undefined;
 }
 
-async function checkPublicationIdentities(config: FeaturesConfig, current: Plan | null) {
-  const unverified = new Map(publicationEntries(config));
-  if (!unverified.size) return;
-  const retired = new Set<string>();
-  const reject = (id: string) => {
-    throw new CliError('INVALID_CONFIG', 2, `Publication ID '${id}' is reserved for its original source and protocol. Use a new ID.`);
-  };
-  for await (const version of confirmedHistory(current)) {
-    for (const [id, previous] of publicationEntries(version.config)) {
-      const candidate = unverified.get(id);
-      if (!candidate) continue;
-      const before = postgisLocation(version.config, previous);
-      const after = postgisLocation(config, candidate);
-      const beforeFile = fileSource(version.config, previous.source);
-      const afterFile = fileSource(config, candidate.source);
-      const sameIdentity = previous.source === candidate.source && previous.protocol === candidate.protocol &&
-        JSON.stringify(before) === JSON.stringify(after) &&
-        beforeFile?.type === afterFile?.type &&
-        vectorFile(version.config, previous.source)?.layer === vectorFile(config, candidate.source)?.layer;
-      if (version === current) {
-        if (!sameIdentity) reject(id);
-      } else {
-        retired.add(id);
-        if (!sameIdentity || beforeFile?.path !== afterFile?.path ||
-            (!before && !beforeFile && version.config.sourcePath !== config.sourcePath)) continue;
-      }
-      unverified.delete(id);
-    }
-    if (!unverified.size) return;
+function publicationLocation(config: FeaturesConfig, publication: Publication) {
+  const postgis = postgisLocation(config, publication);
+  if (postgis) return ['postgis', ...postgis];
+  const file = fileSource(config, publication.source);
+  return file ? [file.type, file.path, vectorFile(config, publication.source)?.layer] : ['geojson', config.sourcePath];
+}
+
+function publicationTargetChanges(current: FeaturesConfig, before: Publication,
+  candidate: FeaturesConfig, after: Publication) {
+  const changes = ['source', 'protocol', 'provider', 'tile_provider'] as const;
+  const changed: string[] = changes.filter((key) => before[key] !== after[key]);
+  if (JSON.stringify(publicationLocation(current, before)) !== JSON.stringify(publicationLocation(candidate, after))) {
+    changed.push('dataLocation');
   }
-  for (const id of retired) if (unverified.has(id)) reject(id);
+  return changed;
 }
 
 function digest(value: string) {
@@ -209,7 +193,6 @@ export async function createPlan(config: FeaturesConfig, yaml?: string,
   let { baseVersion, targetVersion } = versions ?? {};
   if (baseVersion === undefined) baseVersion = (await readActive()).planId;
   const currentPlan = baseVersion ? await readPlan(baseVersion) : null;
-  await checkPublicationIdentities(config, currentPlan);
   const current = currentPlan?.config ?? null;
   if (current && editFile?.originalConfig) {
     const { providerServiceNames: _parsedNames, ...before } = editFile.originalConfig;
@@ -268,6 +251,7 @@ export async function createPlan(config: FeaturesConfig, yaml?: string,
   const outcomes = [...new Set([...previous.keys(), ...next.keys()])].map((id) => {
     const before = previous.get(id);
     const after = next.get(id);
+    const targetChanges = current && before && after ? publicationTargetChanges(current, before, config, after) : [];
     return {
       publicationId: id,
       previousUrl: before && current ? publicationUrl(current, id, before) : null,
@@ -275,10 +259,12 @@ export async function createPlan(config: FeaturesConfig, yaml?: string,
       previousAccess: before?.access ?? null,
       newAccess: after?.access ?? null,
       personalGrants: !after ? 'delete' : before ? 'preserve' : 'none',
+      ...(targetChanges.length && { targetChanges }),
     };
   });
   const changedUrls = new Set(outcomes.filter(({ previousUrl, newUrl }) => previousUrl !== newUrl)
     .map(({ publicationId }) => publicationId));
+  const changedTargets = new Set(outcomes.filter(({ targetChanges }) => targetChanges).map(({ publicationId }) => publicationId));
   const changedProviders = new Set([...Object.keys(current?.providers ?? {}), ...Object.keys(config.providers ?? {})]
     .filter((id) => (current && providerServiceName(current, id) !== providerServiceName(config, id)) ||
       JSON.stringify(current?.providers?.[id]?.image ? current.providers[id] : null) !==
@@ -302,7 +288,8 @@ export async function createPlan(config: FeaturesConfig, yaml?: string,
     targetVersion,
     added: [...next.keys()].filter((id) => !previous.has(id)),
     changed: [...next].filter(([id, publication]) => previous.has(id) &&
-      (platformChanged || changedUrls.has(id) || mapLibreChanged(id, publication) || changedProviders.has(publication.provider) ||
+      (platformChanged || changedUrls.has(id) || changedTargets.has(id) || mapLibreChanged(id, publication) ||
+       changedProviders.has(publication.provider) ||
        (publication.tile_provider !== undefined && changedProviders.has(publication.tile_provider)) ||
        changedFiles.has(publication.source) ||
        JSON.stringify(current && fileSource(current, publication.source)) !== JSON.stringify(fileSource(config, publication.source)) ||
@@ -822,7 +809,6 @@ export async function applyPlan(planId: string) {
         !await sourceContentChanged(plan.sourceHash, current.planId) &&
         !(await fileContentChanges(plan.vectorHashes, current.planId)).size;
     await checkYamlEdit(plan, sameConfiguration ? 'no-change' : 'applying');
-    await checkPublicationIdentities(plan.config, current);
     if (sameConfiguration) {
       const sourceChangedAfterPlanning = hasGeoJson(plan.config) &&
         await sourceContentChanged(await sourceFingerprint(plan.config.sourcePath), current.planId);

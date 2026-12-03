@@ -52,7 +52,7 @@ async function settingsFile(filename: string) {
 
 const mappingFor = { postgis: 'postgis_connections', provider: 'providers', publication: 'publications' } as const;
 
-export async function editDraft(command: string, filename: string, args: string[], version: string | null) {
+export async function editDraft(command: string, filename: string, args: string[], version: string | null, replace: boolean) {
   const original = await workingYaml(filename);
   const saved = await readDraftText(filename);
   let next: string;
@@ -75,7 +75,9 @@ export async function editDraft(command: string, filename: string, args: string[
       document.setIn(['publications', id, 'access'], parameter);
     } else {
       const path = [mappingFor[command as keyof typeof mappingFor], id];
-      if (document.hasIn(path)) throw new CliError('INVALID_CONFIG', 2, `The ID is already in use: ${id}.`);
+      const exists = document.hasIn(path);
+      if (exists && !replace) throw new CliError('INVALID_CONFIG', 2, `The ID is already in use: ${id}. Use --replace to update it.`);
+      if (!exists && replace) throw new CliError('NOT_FOUND', 3, `There is no entry to replace: ${id}.`);
       const settings = await settingsFile(command === 'provider' ? integration : parameter);
       if (command === 'provider') {
         if (Object.hasOwn(settings, 'image') || Object.hasOwn(settings, 'digest')) {
@@ -87,7 +89,7 @@ export async function editDraft(command: string, filename: string, args: string[
         if (typeof publication.source !== 'string' || !/^[a-z][a-z0-9-]{0,62}$/.test(publication.source)) {
           throw new CliError('INVALID_CONFIG', 2, 'Expected a valid source ID in the publication settings.');
         }
-        if (document.hasIn(['sources', publication.source])) {
+        if (!replace && document.hasIn(['sources', publication.source])) {
           throw new CliError('INVALID_CONFIG', 2, 'The source ID already exists. Omit source_settings to use the existing source.');
         }
         document.setIn(['sources', publication.source], document.createNode(sourceSettings));

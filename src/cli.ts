@@ -77,16 +77,19 @@ async function main() {
   }
   if (group === 'draft') {
     const counts = new Map([['postgis', 2], ['provider', 3], ['publication', 2], ['access', 2], ['auth', 1], ['rebase', 1]]);
-    if (!command || !argument || counts.get(command) !== extra.length ||
-        (command !== 'auth' && command !== 'rebase' && !/^[a-z][a-z0-9-]{0,62}$/.test(extra[0]!))) {
-      throw new CliError('INVALID_INPUT', 2, 'Usage: draft (postgis|publication) <platform.yaml> <id> <settings.yaml> | ' +
-        'draft provider <platform.yaml> <id> <image> <integration.yaml> | draft access <platform.yaml> <id> <mode> | ' +
+    const replace = extra.includes('--replace');
+    const draftArguments = extra.filter((value) => value !== '--replace');
+    if (!command || !argument || counts.get(command) !== draftArguments.length ||
+        (replace && (extra.length !== draftArguments.length + 1 || !['postgis', 'provider', 'publication'].includes(command))) ||
+        (command !== 'auth' && command !== 'rebase' && !/^[a-z][a-z0-9-]{0,62}$/.test(draftArguments[0]!))) {
+      throw new CliError('INVALID_INPUT', 2, 'Usage: draft (postgis|publication) <platform.yaml> <id> <settings.yaml> [--replace] | ' +
+        'draft provider <platform.yaml> <id> <image> <integration.yaml> [--replace] | draft access <platform.yaml> <id> <mode> | ' +
         'draft (auth|rebase) <platform.yaml> <candidate.yaml>');
     }
     const updated = await withDraftLock(argument, async (filename) => {
       const status = await configurationStatus();
       if (status.pendingPlanId) throw new CliError('APPLY_IN_PROGRESS', 5, 'Finish the pending plan before editing the draft.');
-      return editDraft(command, filename, extra, status.currentVersion);
+      return editDraft(command, filename, draftArguments, status.currentVersion, replace);
     });
     success('OK', updated, `Draft: ${updated.draftFile}`);
     return;
@@ -163,8 +166,9 @@ async function main() {
     ...(plan.auth.changed ? [`Registration and sign-in: ${plan.auth.before ? 'on' : 'off'} → ${plan.auth.after ? 'on' : 'off'}`] : []),
     `Public URL: ${plan.previousPublicUrl ?? '(none)'} → ${plan.publicUrl}`,
     `URL: ${plan.previousUrl ?? '(none)'} → ${plan.newUrl ?? '(none)'}`,
-    ...plan.publications.map(({ publicationId, previousUrl, newUrl, previousAccess, newAccess, personalGrants }) =>
-      `${publicationId}: ${previousUrl ?? '(none)'} → ${newUrl ?? '(none)'} | access: ${previousAccess ?? 'none'} → ${newAccess ?? 'none'} | grants: ${personalGrants}`),
+    ...plan.publications.map(({ publicationId, previousUrl, newUrl, previousAccess, newAccess, personalGrants, targetChanges }) =>
+      `${publicationId}: ${previousUrl ?? '(none)'} → ${newUrl ?? '(none)'} | access: ${previousAccess ?? 'none'} → ${newAccess ?? 'none'} | grants: ${personalGrants}` +
+      (targetChanges ? ` | target changes: ${targetChanges.join(', ')}` : '')),
     `Services: ${plan.services.join(', ') || 'none'}`,
     `Routes to close: ${plan.routesToClose.join(', ') || 'none'}`,
   ].join('\n'));

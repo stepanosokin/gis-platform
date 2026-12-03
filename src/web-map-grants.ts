@@ -155,6 +155,7 @@ export async function decideWebMapRequest(pool: Pool, resource: string, id: stri
     const result = await client.query(`
       UPDATE web_map_grant SET decision = $3, user_id = $4, approved = $5
       WHERE id = $1 AND resource = $2 AND decision IS NULL AND expires_at > clock_timestamp()
+      AND $5::text[] <@ requested
       AND EXISTS (
         SELECT 1 FROM session WHERE id = $6 AND "userId" = $4 AND "expiresAt" > clock_timestamp()
       )

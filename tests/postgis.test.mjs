@@ -457,23 +457,23 @@ test('dynamic PostGIS publications through the gateway', async (t) => {
     assert.deepEqual(ids(matching), ['middle']);
     assert.equal(Date.parse(matching.features[0].properties.captured_at), Date.parse('2026-11-02T12:00:00Z'));
   });
-  await t.test('active and retired PostGIS IDs stay bound to the original database and relation', async () => {
+  await t.test('PostGIS publications can change their data location and reuse a removed ID', async () => {
     draft.postgis_connections.live.password_file = join(dirname(filename), 'postgres.password');
     // Keep the source ID and relation while switching its connection to the other database.
     draft.sources['external-places'] = { ...source, connection: 'archive' };
     await writeFile(filename, stringify(draft));
-    const active = cliResult('plan', filename);
-    assert.equal(active.status, 2);
-    assert.match(JSON.parse(active.stdout).data.message, /reserved for its original source/);
+    const active = cli('plan', filename).publications.find(({ publicationId }) => publicationId === 'observations');
+    assert.deepEqual(active.targetChanges, ['dataLocation']);
+    assert.equal(active.personalGrants, 'preserve');
     draft.sources['external-places'] = source;
     delete draft.publications.observations;
     await writeFile(filename, stringify(draft));
     cli('apply', cli('plan', filename).planId);
     draft.publications.observations = { ...draft.publications.archive, title: 'Reassigned' };
     await writeFile(filename, stringify(draft));
-    const result = cliResult('plan', filename);
-    assert.equal(result.status, 2);
-    assert.match(JSON.parse(result.stdout).data.message, /reserved for its original source/);
+    const reused = cli('plan', filename);
+    assert.deepEqual(reused.added, ['observations']);
+    assert.equal(reused.publications.find(({ publicationId }) => publicationId === 'observations').personalGrants, 'none');
     const replacementFile = join(dirname(filename), 'replacement.password');
     await writeFile(replacementFile, readerPassword, { mode: 0o600 });
     draft.postgis_connections.live.password_file = replacementFile;

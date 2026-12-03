@@ -1814,17 +1814,29 @@ export async function publicationGrantRemoval({ config, directory }: Revision, p
     throw new Error('Invalid publication removal.');
   }
   const version = `'${planId}'`;
+  const removedIds = action === 'abort' ? '' : action.deleteIds.map((id) => `'${id}'`).join(', ');
   // The first transaction decides the outcome. A delayed worker cannot delete
   // grants if recovery has already recorded an aborted removal.
   const command = action === 'abort'
     ? `INSERT INTO publication_grant_removal (version, committed) VALUES (${version}, false) ON CONFLICT DO NOTHING;`
     : `
       DO $grant_removal$
+      DECLARE removed_ids text[] := ARRAY[${removedIds}];
       BEGIN
         INSERT INTO publication_grant_removal (version, committed) VALUES (${version}, true) ON CONFLICT DO NOTHING;
-        IF FOUND AND to_regclass('public.publication_grant') IS NOT NULL THEN
-          DELETE FROM public.publication_grant
-            WHERE publication_id IN (${action.deleteIds.map((id) => `'${id}'`).join(', ')});
+        IF FOUND THEN
+          IF to_regclass('public.publication_grant') IS NOT NULL THEN
+            DELETE FROM public.publication_grant WHERE publication_id = ANY(removed_ids);
+          END IF;
+          IF to_regclass('public.web_map_grant') IS NOT NULL THEN
+            DELETE FROM public.web_map_grant
+              WHERE (decision = 'allow' AND approved <@ removed_ids)
+                 OR (decision IS NULL AND requested <@ removed_ids);
+            UPDATE public.web_map_grant
+              SET requested = ARRAY(SELECT id FROM unnest(requested) AS id WHERE id <> ALL(removed_ids)),
+                  approved = ARRAY(SELECT id FROM unnest(approved) AS id WHERE id <> ALL(removed_ids))
+              WHERE requested && removed_ids OR approved && removed_ids;
+          END IF;
         END IF;
       END
       $grant_removal$;

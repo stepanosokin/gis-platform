@@ -1440,37 +1440,89 @@ test('a database error deleting publication grants rolls back the candidate', as
   cli(['access', 'revoke', 'private-places', '--email', email]);
 });
 
-test('a removed publication ID stays reserved for its source and protocol', async () => {
+test('publication IDs preserve access on update and get fresh permissions after reuse', async () => {
+  const email = 'publication-id-reuse@example.test';
+  const publicationId = 'private-places';
+  const other = 'other-private';
+  const otherItems = '/pygeoapi/features/collections/other-private/items/central?f=json';
+  await register(email, password);
+  const cookie = await signIn(email, password);
+  const headers = { Cookie: cookie };
+  for (const id of [publicationId, other]) cli(['access', 'grant', id, '--email', email]);
+
+  const start = await request('/mcp/web-map/v1/device', {
+    method: 'POST', headers: { Origin: 'null' },
+    body: new URLSearchParams({ publication_ids: [publicationId, other].join(',') }),
+  });
+  assert.equal(start.status, 200);
+  const device = await start.json();
+  const consent = new URL(device.verification_uri_complete);
+  const page = await request(consent.pathname + consent.search, { headers });
+  assert.equal(page.status, 200);
+  const approval = new URLSearchParams([...(await page.text()).matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)]
+    .map(([, name, value]) => [name, value]));
+  approval.set('decision', 'allow');
+  assert.equal((await request(consent.pathname, {
+    method: 'POST', headers: { ...headers, Origin: gateway }, body: approval,
+  })).status, 200);
+  await setTimeout(device.interval * 1000);
+  const poll = await request('/mcp/web-map/v1/token', {
+    method: 'POST', headers: { Origin: 'null' }, body: new URLSearchParams({
+      device_code: device.device_code, grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+    }),
+  });
+  assert.equal(poll.status, 200);
+  const grant = await poll.json();
+  assert.deepEqual(grant.publication_ids, [publicationId, other]);
+  const mapHeaders = { Authorization: 'Bearer ' + grant.access_token, Origin: 'null' };
+  await freshGet(items, mapHeaders, 200);
+
   const { currentVersion } = cli(['status']);
-  const removal = await planPrivateConfig(({ publications }) => { delete publications['private-places']; });
-  cli(['config', 'apply', removal.planId]);
-
-  const assignNewSource = (draft) => {
-    draft.sources = { replacement: { type: 'geojson', path: 'replacement.geojson' } };
-    draft.publications = { 'private-places': { ...draft.publications['private-places'], source: 'replacement' } };
+  const changeSource = (draft, source) => {
+    draft.sources = { [source]: Object.values(draft.sources)[0] };
+    for (const entry of Object.values(draft.publications)) entry.source = source;
   };
-  const rejected = await planPrivateConfig(assignNewSource, 'INVALID_CONFIG', 2);
-  assert.match(rejected.message, /'private-places' is reserved/);
-  const retargeted = await planPrivateConfig((draft) => {
-    Object.values(draft.sources)[0].path = 'replacement.geojson';
-    draft.publications = { 'private-places': draft.publications['private-places'] };
-  }, 'INVALID_CONFIG', 2);
-  assert.match(retargeted.message, /'private-places' is reserved/);
-  await planPrivateConfig(({ publications }) => {
-    publications['private-places'].protocol = 'tiles';
-  }, 'INVALID_CONFIG', 2);
-  assert.equal(cli(['status']).currentVersion, removal.planId);
+  const workingFile = process.env.GIS_TEST_CONFIG;
+  const originalYaml = await readFile(workingFile, 'utf8');
+  const originalConfig = parse(originalYaml);
+  const originalPublication = originalConfig.publications[publicationId];
+  const settingsFile = join(dirname(workingFile), 'replace-publication.yaml');
+  await writeFile(settingsFile, stringify({
+    ...originalPublication, title: 'Updated private places',
+    source_settings: originalConfig.sources[originalPublication.source],
+  }));
+  const edit = ['draft', 'publication', workingFile, publicationId, settingsFile];
+  cli(edit, 'INVALID_CONFIG', 2);
+  const { draftFile } = cli([...edit, '--replace']);
+  const reviewed = parse(await readFile(draftFile, 'utf8'));
+  assert.equal(reviewed.publications[publicationId].title, 'Updated private places');
+  changeSource(reviewed, 'replacement');
+  const reviewedFile = join(dirname(workingFile), 'reviewed-publication-update.yaml');
+  await writeFile(reviewedFile, stringify(reviewed));
+  cli(['draft', 'rebase', workingFile, reviewedFile]);
+  const updated = cli(['config', 'plan', '--draft', workingFile]);
+  const impact = updated.publications.find((entry) => entry.publicationId === publicationId);
+  assert.equal(impact.personalGrants, 'preserve');
+  assert.deepEqual(impact.targetChanges, ['source']);
+  cli(['config', 'apply', updated.planId]);
+  assert.equal(parse(await readFile(workingFile, 'utf8')).publications[publicationId].source, 'replacement');
+  await freshGet(items, headers, 200);
+  await freshGet(items, mapHeaders, 200);
 
-  const restore = cli(['config', 'plan', '--rollback-to', currentVersion]);
-  cli(['config', 'apply', restore.planId]);
-  const renamed = await planPrivateConfig(({ publications }) => { publications.places.title = 'Renamed public places'; });
-  const publication = renamed.publications.find(({ publicationId }) => publicationId === 'places');
-  assert.equal(publication.newUrl, publication.previousUrl);
-  cli(['config', 'apply', renamed.planId]);
-  const collection = await freshGet('/pygeoapi/features/collections/places?f=json', {}, 200, true);
-  assert.equal(collection.id, 'places');
-  assert.equal(collection.title, 'Renamed public places');
+  const removal = await planPrivateConfig((draft) => { delete draft.publications[publicationId]; });
+  cli(['config', 'apply', removal.planId]);
+  await freshGet(items, headers, 404);
+  const reuse = await planPrivateConfig((draft) => changeSource(draft, 'reused'));
+  cli(['config', 'apply', reuse.planId]);
+  await freshGet(items, headers, 403);
+  cli(['access', 'grant', publicationId, '--email', email]);
+  await freshGet(items, headers, 200);
+  await freshGet(items, mapHeaders, 401);
+  await freshGet(otherItems, mapHeaders, 200);
   cli(['config', 'apply', cli(['config', 'plan', '--rollback-to', currentVersion]).planId]);
+  await writeFile(workingFile, originalYaml);
+  cli(['access', 'revoke', publicationId, '--email', email]);
+  cli(['access', 'revoke', other, '--email', email]);
 });
 
 test('all publications can be removed together with auth and restored without their grants', async () => {
@@ -1589,6 +1641,7 @@ test('moving a private publication between provider instances preserves its URL,
     previousUrl: new URL(privateCollection, gateway).href,
     newUrl: new URL(privateCollection, gateway).href,
     previousAccess: 'private', newAccess: 'private', personalGrants: 'preserve',
+    targetChanges: ['provider'],
   });
   assert.ok(transition.services.includes('provider-dedicated'));
   cli(['config', 'apply', transition.planId]);

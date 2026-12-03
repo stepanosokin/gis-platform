@@ -467,6 +467,7 @@ test('updating a provider pulls both a new tag and a new digest under one tag, t
     publicationId: 'places', previousUrl: `${gateway}${builtInFeatures}/collections/places`,
     newUrl: `${gateway}/new-features/collections/places`, previousAccess: 'public',
     newAccess: 'public', personalGrants: 'preserve',
+    targetChanges: ['provider'],
   });
   await get(builtInFeatures + '/collections/places/items?f=json', 404);
   const path = '/new-features/collections/places/items?f=json';
