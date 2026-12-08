@@ -16,7 +16,7 @@ import { renderVectorTiles } from './mvt-browser.mjs';
 import { executeQgis } from './qgis-client.mjs';
 import { assertRasterPixels, rasterColors } from './maps-fixtures.mjs';
 import { solidPng } from './raster-tile-fixtures.mjs';
-import { assertLandingOpenApi } from './platform-landing.mjs';
+import { assertLandingOpenApi, assertLandingPublication } from './platform-landing.mjs';
 import { connectMcp, connectModernMcp } from './mcp-client.mjs';
 import { startMcpAuthorization } from '../dist/mcp-oauth-client.js';
 import { PNG } from 'pngjs';
@@ -681,6 +681,28 @@ test('one pygeoapi serves nested Features, Maps and Tiles with separate catalogs
   const guestHome = await (await request('/')).text();
   assert.ok(!guestHome.includes(`href="${described.url}"`));
   assertLandingOpenApi(guestHome, `${gateway}${featuresRoot}/collections/places`, `${gateway}${featuresRoot}/openapi?f=json`);
+  const header = (html, section) => {
+    const table = html.match(new RegExp(`<table aria-labelledby="${section}">([\\s\\S]*?)</table>`));
+    const head = table?.[1].match(/<thead>([\s\S]*?)<\/thead>/);
+    assert.ok(head, `Missing catalogue header for ${section}`);
+    return [...head[1].matchAll(/<th scope="col">([^<]+)<\/th>/g)].map(([, title]) => title);
+  };
+  assert.deepEqual(header(guestHome, 'providers'), ['Название', 'OpenAPI']);
+  assert.deepEqual(header(guestHome, 'publications'), ['Название', 'Провайдер', 'Протокол', 'OpenAPI']);
+  for (const [catalog, href, provider, name, standard] of [
+    [guestHome, `${featuresRoot}/collections/places`, 'pygeoapi (built-in-pygeoapi)', 'OGC API – Features', 'ogcapi-features'],
+    [guestHome, '/provider-pygeoapi-archive/features/collections/archive-places', 'pygeoapi (provider-pygeoapi-archive)',
+      'OGC API – Features', 'ogcapi-features'],
+    [home, `${mapsRoot}/collections/terrain`, 'pygeoapi (built-in-pygeoapi)', 'OGC API – Maps', 'ogcapi-maps'],
+    [home, `${tilesRoot}/collections/observations`, 'pygeoapi (built-in-pygeoapi)', 'OGC API – Tiles', 'ogcapi-tiles'],
+    [guestHome, `${dggsRoot}/collections/grid`, 'pyDGGSAPI (provider-pydggsapi)',
+      'OGC API – Discrete Global Grid Systems (DGGS)', 'dggs'],
+  ]) {
+    assertLandingPublication(catalog, gateway + href, provider, name, `https://www.ogc.org/standards/${standard}/`);
+  }
+  const directProtocol = assertLandingPublication(home, described.url, 'Martin (provider-martin)',
+    'Веб-тайлы XYZ (TileJSON)', 'https://github.com/mapbox/tilejson-spec');
+  assert.match(directProtocol, /href="https:\/\/github\.com\/mapbox\/vector-tile-spec">Mapbox Vector Tile \(MVT\)<\/a> или растровые тайлы/);
   const martinSpec = await (await request(described.openapi_url, 200, bearer)).json();
   assert.ok(martinSpec.paths['/direct/{z}/{x}/{y}'].get);
   const paths = [

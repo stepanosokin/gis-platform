@@ -11,7 +11,7 @@ import { setTimeout } from 'node:timers/promises';
 import express from 'express';
 import { parse, stringify } from 'yaml';
 import { auth, cookieFrom, emailLink, register, request, session, signIn } from './access-client.mjs';
-import { assertLandingOpenApi } from './platform-landing.mjs';
+import { assertLandingOpenApi, assertLandingPublication } from './platform-landing.mjs';
 import { connectMcp, connectModernMcp, mcpInitialize, mcpRequest, mcpVersion,
   modernMcpRequest, responseMessage } from './mcp-client.mjs';
 import { McpOAuthReauthorizationError, McpOAuthUnavailableError, openMcpOAuthSession,
@@ -1190,9 +1190,15 @@ test('personal grants and revocations apply to the next request for exactly one 
   assert.ok(grant.userId);
   assert.equal(grant.publicationId, 'private-places');
   const personalized = await landing(options);
-  for (const path of ['/pygeoapi/features/collections/places', privateCollection]) {
-    assertLandingOpenApi(personalized, gateway + path, schemaUrl);
+  const collectionUrls = ['registered-places', 'places', 'private-places']
+    .map((id) => `${gateway}/pygeoapi/features/collections/${id}`);
+  for (const url of collectionUrls) {
+    assertLandingOpenApi(personalized, url, schemaUrl);
+    assertLandingPublication(personalized, url, 'pygeoapi (file-features)', 'OGC API – Features',
+      'https://www.ogc.org/standards/ogcapi-features/');
   }
+  const positions = collectionUrls.map((url) => personalized.indexOf(`href="${url}"`));
+  assert.ok(positions[0] < positions[1] && positions[1] < positions[2], 'Publication order is preserved after granting access');
   assert.doesNotMatch(personalized, /other-private/);
   cli(['access', 'grant', 'private-places', '--user-id', grant.userId], 'NO_CHANGE');
   const response = await request(items, options);

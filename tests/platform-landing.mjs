@@ -1,12 +1,25 @@
 import assert from 'node:assert/strict';
 
-export function assertLandingOpenApi(html, nameOrHref, expectedUrl, kind) {
+function landingRow(html, nameOrHref, kind) {
   const rows = html.matchAll(/<tr\b([^>]*)>([\s\S]*?)<\/tr>/g);
-  const cells = /^\s*<th\b[^>]*>([\s\S]*?)<\/th>\s*<td\b[^>]*>([\s\S]*?)<\/td>\s*$/;
+  const cells = /<(?:th|td)\b[^>]*>([\s\S]*?)<\/(?:th|td)>/g;
   const row = Array.from(rows).filter(([, attributes]) => !kind || attributes.includes(`class="${kind}"`))
-    .map(([, , content]) => content.match(cells))
-    .find((match) => match?.[1] === nameOrHref || match?.[1].includes(`href="${nameOrHref}"`));
+    .map(([, , content]) => Array.from(content.matchAll(cells), ([, value]) => value))
+    .find(([title]) => title === nameOrHref || title?.includes(`href="${nameOrHref}"`));
   assert.ok(row, `Missing catalogue row for ${nameOrHref}`);
-  if (expectedUrl) assert.equal(row[2], `<a href="${expectedUrl}">OpenAPI</a>`, nameOrHref);
-  else assert.equal(row[2], '', nameOrHref);
+  return row;
+}
+
+export function assertLandingOpenApi(html, nameOrHref, expectedUrl, kind) {
+  const row = landingRow(html, nameOrHref, kind);
+  assert.ok(row.length > 1, `Missing OpenAPI cell for ${nameOrHref}`);
+  assert.equal(row.at(-1), expectedUrl ? `<a href="${expectedUrl}">OpenAPI</a>` : '', nameOrHref);
+}
+
+export function assertLandingPublication(html, href, provider, protocol, spec) {
+  const row = landingRow(html, href);
+  assert.equal(row.length, 4, `Expected four publication cells for ${href}`);
+  assert.equal(row[1], provider, href);
+  assert.ok(row[2].includes(`<a href="${spec}">${protocol}</a>`), href);
+  return row[2];
 }
