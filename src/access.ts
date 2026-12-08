@@ -22,9 +22,9 @@ import { validTokenId, type AdminPermission } from './admin-command.js';
 import { CliError } from './cli-result.js';
 import { authorizePersonalToken, listPersonalTokens, preparePersonalTokens, publicationBearer, revokePersonalToken,
   tokenLifetime, tokenNameLimit } from './personal-tokens.js';
-import { mcpIdentityHeader } from './mcp-auth-contract.js';
+import { isPublicationApiToken, mcpIdentityHeader } from './mcp-auth-contract.js';
 import { mcpIdentityUser, mountMcpAuthorization } from './mcp-oauth.js';
-import { prepareMcpAuthorization } from './mcp-oauth-store.js';
+import { prepareMcpAuthorization, readPublicationApiUser } from './mcp-oauth-store.js';
 import { mountWebMapAccess, webMapTokenUser } from './web-map-access.js';
 import { isWebMapToken, prepareWebMapGrants } from './web-map-grants.js';
 import type { WebMapPublication } from './web-map-contract.js';
@@ -214,6 +214,13 @@ async function readPublicationIdentity(req: Request, publication?: readonly [str
   }
   const secret = publicationBearer(req);
   if (secret !== undefined) {
+    if (secret && isPublicationApiToken(secret)) {
+      const userId = settings.mcpResource && req.path !== '/' &&
+        await readPublicationApiUser(pool, settings.mcpResource, secret);
+      if (!userId) return null;
+      const reader = await readPublicationReader(pool, userId, administratorEmails);
+      return reader?.emailVerified ? { reader, userId, tokenId: undefined } : null;
+    }
     if (secret && isWebMapToken(secret)) {
       if (!publication || !webMapPublications.has(publication[0])) return null;
       const userId = await webMapTokenUser(pool, settings.origin, secret, publication[0]);

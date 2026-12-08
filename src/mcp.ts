@@ -16,6 +16,7 @@ import { readRuntimeSettings, signInResource, visiblePublications, webMapTemplat
 import { codexCliLoginGuidance, registerMcpSignIn, signInCatalogGuidance, signInRequestPrompt } from './mcp-sign-in.js';
 import { legacyToolChangeStream, limitToolStreams, toolChanges, type ToolAudience } from './mcp-notifications.js';
 import { registerWebMapRoutes, registerWebMapTemplate } from './web-map.js';
+import { mountPublicationReader } from './publication-reader-route.js';
 
 // Refuse to start without a readable deployment manifest.
 await readRuntimeSettings();
@@ -25,6 +26,7 @@ app.use((_req, res, next) => {
   res.set('Cache-Control', 'no-store');
   next();
 });
+mountPublicationReader(app);
 
 const legacyVersion = '2025-11-25';
 const supportedVersions = ['2026-07-28', legacyVersion];
@@ -66,7 +68,7 @@ const handler = createMcpHandler(async ({ era, authInfo, requestInfo }) => {
     catalogLoginGuidance: settings.resource && !authInfo ? codexCliLoginGuidance(settings.resource) : undefined,
     registrationUrl,
   });
-  if (signIn) registerMcpSignIn(server, signIn, authInfo !== undefined);
+  if (signIn) registerMcpSignIn(server, signIn, authInfo?.token);
   const webMaps = webMapTemplatePublications(settings, visible);
   if (webMaps.length) registerWebMapTemplate(server, webMaps, settings.origin);
   if (featureResourceAuthority) registerFeatureResources(server, features, featureResourceAuthority, confirmation);

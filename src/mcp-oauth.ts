@@ -2,10 +2,12 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import express, { type Express, type Request, type Response } from 'express';
 import type { Pool } from 'pg';
 import { accountPagePolicy, loginForm, page } from './account-pages.js';
-import { mcpAuthorizationMetadata, mcpAuthorizePath, mcpBearerToken, mcpIdentityPath,
-  mcpOpaqueSecretPattern, mcpProtectedResource, mcpReadScope, mcpRevokePath, mcpTokenPath } from './mcp-auth-contract.js';
+import { isPublicationApiToken, mcpAuthorizationMetadata, mcpAuthorizePath, mcpBearerToken, mcpIdentityPath,
+  mcpOpaqueSecretPattern, mcpProtectedResource, mcpReadScope, mcpRevokePath, mcpTokenPath, publicationApiGrant,
+  publicationApiPath, publicationApiScope, publicationExchangePath } from './mcp-auth-contract.js';
 import { createMcpClientMetadata, isMcpClientId } from './mcp-client-metadata.js';
-import { issueMcpCode, mcpSecretHash, readMcpToken, redeemMcpCode, revokeMcpGrant, rotateMcpTokens } from './mcp-oauth-store.js';
+import { issueMcpCode, issuePublicationExchange, mcpSecretHash, readMcpToken, redeemMcpCode, redeemPublicationExchange,
+  revokeMcpGrant, rotateMcpTokens } from './mcp-oauth-store.js';
 import { escapeHtml } from './platform-landing.js';
 
 const field = (value: unknown) => typeof value === 'string' ? value : '';
@@ -48,6 +50,7 @@ interface AuthorizationSettings {
 export function mountMcpAuthorization(app: Express, pool: Pool, settings: AuthorizationSettings) {
   const { resource, secret } = settings;
   const { origin } = new URL(resource);
+  const publicationResource = origin + publicationApiPath;
   const clients = createMcpClientMetadata();
   const mcpPage = (title: string, body: string, script = false) =>
     page(title, body, script, settings.featuresRoot, settings.registrationEnabled);
@@ -61,12 +64,12 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
     }),
     response_types_supported: ['code'],
     response_modes_supported: ['query'],
-    grant_types_supported: ['authorization_code', 'refresh_token'],
+    grant_types_supported: ['authorization_code', 'refresh_token', publicationApiGrant],
     token_endpoint_auth_methods_supported: ['none'],
     code_challenge_methods_supported: ['S256'],
     authorization_response_iss_parameter_supported: true,
     client_id_metadata_document_supported: true,
-    scopes_supported: [mcpReadScope],
+    scopes_supported: [mcpReadScope, publicationApiScope],
   };
   app.get(mcpAuthorizationMetadata, (_req, res) => res.json(metadata));
   app.get(mcpProtectedResource, (_req, res) => res.json({
@@ -112,12 +115,15 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
       // Keep Origin on the same-origin form POST. The callback gets no Referer.
       res.set('Referrer-Policy', 'same-origin');
       return res.send(mcpPage('Authorize GIS Platform MCP',
-        `<p>Your MCP client can read publications available to your account.</p>
+        `<p>Your MCP client can browse the catalog and read publications currently available to your account,
+including publications you gain access to later. You can also allow it to read through the publication HTTP API.</p>
 <form method="post" action="${mcpAuthorizePath}">${fields}
-<button name="decision" value="allow">Authorize</button><button name="decision" value="deny">Deny</button></form>`));
+<button name="decision" value="allow_publications">Authorize catalog and HTTP API</button>
+<button name="decision" value="allow">Authorize MCP only</button><button name="decision" value="deny">Deny</button></form>`));
     }
-    if (!session || input.decision !== 'allow') return finish({ error: 'access_denied' });
-    const code = await issueMcpCode(pool, session, { clientId, resource, redirect, challenge });
+    const publicationConsent = input?.decision === 'allow_publications';
+    if (!session || (input?.decision !== 'allow' && !publicationConsent)) return finish({ error: 'access_denied' });
+    const code = await issueMcpCode(pool, session, { clientId, resource, redirect, challenge }, publicationConsent);
     return finish(code ? { code } : { error: 'access_denied' });
   }
   app.get(mcpAuthorizePath, authorize);
@@ -125,22 +131,34 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
     if (req.get('Origin') !== origin) return res.sendStatus(403);
     next();
   }, form, authorize);
+  app.post(publicationExchangePath, express.json({ limit: '1kb' }), async (req, res) => {
+    const token = mcpBearerToken(req.get('Authorization'));
+    const challenge = field(req.body?.challenge);
+    if (!token || !mcpOpaqueSecretPattern.test(challenge)) return res.sendStatus(token ? 400 : 401);
+    const result = await issuePublicationExchange(pool, resource, token, challenge);
+    if (!result) return res.sendStatus(401);
+    res.set('Cache-Control', 'no-store').json(result.status === 'publication_exchange_ready'
+      ? { ...result, resource: publicationResource, token_endpoint: origin + mcpTokenPath }
+      : result);
+  });
   app.post(mcpTokenPath, form, async (req, res) => {
     const input = req.body;
     const error = (name: string) => res.status(400).json({ error: name });
     if (!req.is('application/x-www-form-urlencoded')) return error('invalid_request');
-    if (input?.grant_type !== 'authorization_code' && input?.grant_type !== 'refresh_token') {
+    if (input?.grant_type !== 'authorization_code' && input?.grant_type !== 'refresh_token' &&
+        input?.grant_type !== publicationApiGrant) {
       return error('unsupported_grant_type');
     }
-    if (input.resource !== resource) return error('invalid_target');
+    const publication = input.grant_type === publicationApiGrant;
+    if (input.resource !== (publication ? publicationResource : resource)) return error('invalid_target');
     const clientId = field(input.client_id);
     if (!isMcpClientId(clientId)) return error('invalid_client');
-    if (input.scope !== undefined && input.scope !== mcpReadScope) return error('invalid_scope');
-    const pair = input.grant_type === 'refresh_token'
-      ? await refresh(input.refresh_token, clientId)
-      : await exchange(input, clientId);
+    const scope = publication ? publicationApiScope : mcpReadScope;
+    if (input.scope !== undefined && input.scope !== scope) return error('invalid_scope');
+    const pair = publication ? await exchangePublication(input, clientId) :
+      input.grant_type === 'refresh_token' ? await refresh(input.refresh_token, clientId) : await exchange(input, clientId);
     if (!pair) return error('invalid_grant');
-    res.set('Pragma', 'no-cache').json({ ...pair, scope: mcpReadScope });
+    res.set('Cache-Control', 'no-store').set('Pragma', 'no-cache').json({ ...pair, scope });
   });
 
   async function refresh(token: unknown, clientId: string) {
@@ -158,6 +176,13 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
     return redeemMcpCode(pool, code, { clientId, resource, redirect, challenge: mcpSecretHash(verifier) });
   }
 
+  async function exchangePublication(input: Record<string, unknown>, clientId: string) {
+    const code = field(input.code);
+    const verifier = field(input.code_verifier);
+    if (!mcpOpaqueSecretPattern.test(code) || !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) return null;
+    return redeemPublicationExchange(pool, resource, clientId, code, mcpSecretHash(verifier));
+  }
+
   if (settings.revocation) app.post(mcpRevokePath, form, async (req, res) => {
     const input = req.body;
     if (!req.is('application/x-www-form-urlencoded') || typeof input?.token !== 'string' || !input.token) {
@@ -165,7 +190,9 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
     }
     const clientId = field(input.client_id);
     if (!isMcpClientId(clientId)) return res.status(400).json({ error: 'invalid_client' });
-    if (mcpOpaqueSecretPattern.test(input.token)) await revokeMcpGrant(pool, input.token, clientId, resource);
+    if (mcpOpaqueSecretPattern.test(input.token) || isPublicationApiToken(input.token)) {
+      await revokeMcpGrant(pool, input.token, clientId, resource);
+    }
     res.status(200).end();
   });
 

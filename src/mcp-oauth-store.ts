@@ -1,7 +1,9 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
+import { publicationApiTokenPrefix } from './mcp-auth-contract.js';
 
 const accessLifetime = 15 * 60;
+const publicationAccessLifetime = 2 * 60;
 export const mcpSecretHash = (value: string) => createHash('sha256').update(value).digest('base64url');
 const secret = () => randomBytes(32).toString('base64url');
 
@@ -24,6 +26,21 @@ export async function prepareMcpAuthorization(pool: Pool) {
       authorized_at timestamptz NOT NULL,
       refresh_until timestamptz NOT NULL
     );
+    ALTER TABLE mcp_oauth_code ADD COLUMN IF NOT EXISTS publication_consent boolean NOT NULL DEFAULT false;
+    ALTER TABLE mcp_oauth_grant ADD COLUMN IF NOT EXISTS publication_consent boolean NOT NULL DEFAULT false;
+    CREATE TABLE IF NOT EXISTS mcp_oauth_publication_code (
+      hash text PRIMARY KEY,
+      grant_id uuid NOT NULL REFERENCES mcp_oauth_grant(id) ON DELETE CASCADE,
+      challenge text NOT NULL,
+      expires_at timestamptz NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS mcp_oauth_publication_access (
+      hash text PRIMARY KEY,
+      grant_id uuid NOT NULL REFERENCES mcp_oauth_grant(id) ON DELETE CASCADE,
+      expires_at timestamptz NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS mcp_oauth_publication_code_grant ON mcp_oauth_publication_code(grant_id, expires_at);
+    CREATE INDEX IF NOT EXISTS mcp_oauth_publication_access_grant ON mcp_oauth_publication_access(grant_id, expires_at);
     CREATE TABLE IF NOT EXISTS mcp_oauth_refresh (
       hash text PRIMARY KEY,
       grant_id uuid NOT NULL REFERENCES mcp_oauth_grant(id) ON DELETE CASCADE,
@@ -110,15 +127,17 @@ interface AuthorizationCode {
   challenge: string;
 }
 
-export async function issueMcpCode(pool: Pool, session: { userId: string; sessionId: string }, code: AuthorizationCode) {
+export async function issueMcpCode(pool: Pool, session: { userId: string; sessionId: string }, code: AuthorizationCode,
+  publicationConsent: boolean) {
   return transaction(pool, async (client) => {
     if (!await lockActiveUser(client, session.userId)) return null;
     const value = secret();
     const stored = await client.query(`
-      INSERT INTO mcp_oauth_code (hash, user_id, client_id, resource, redirect_uri, challenge, expires_at)
-      SELECT $1, $2, $3, $4, $5, $6, clock_timestamp() + interval '5 minutes'
+      INSERT INTO mcp_oauth_code (hash, user_id, client_id, resource, redirect_uri, challenge, expires_at, publication_consent)
+      SELECT $1, $2, $3, $4, $5, $6, clock_timestamp() + interval '5 minutes', $8
       FROM session WHERE id = $7 AND "userId" = $2 AND "expiresAt" > clock_timestamp()
-    `, [mcpSecretHash(value), session.userId, code.clientId, code.resource, code.redirect, code.challenge, session.sessionId]);
+    `, [mcpSecretHash(value), session.userId, code.clientId, code.resource, code.redirect, code.challenge, session.sessionId,
+      publicationConsent]);
     if (!stored.rowCount) return null;
     await pruneMcpCredentials(client, session.userId);
     return value;
@@ -175,11 +194,11 @@ export async function redeemMcpCode(pool: Pool, value: string, code: Authorizati
         DELETE FROM mcp_oauth_code
         WHERE hash = $1 AND client_id = $2 AND resource = $3 AND redirect_uri = $4 AND challenge = $5
           AND expires_at > clock_timestamp()
-        RETURNING user_id, client_id, resource, expires_at - interval '5 minutes' AS authorized_at
+        RETURNING user_id, client_id, resource, publication_consent, expires_at - interval '5 minutes' AS authorized_at
       )
-      INSERT INTO mcp_oauth_grant (id, user_id, client_id, resource, authorized_at, refresh_until)
+      INSERT INTO mcp_oauth_grant (id, user_id, client_id, resource, authorized_at, refresh_until, publication_consent)
       SELECT $6, user_id, client_id, resource, authorized_at,
-        LEAST(authorized_at + interval '2160 hours', clock_timestamp() + interval '720 hours') FROM redeemed
+        LEAST(authorized_at + interval '2160 hours', clock_timestamp() + interval '720 hours'), publication_consent FROM redeemed
       RETURNING id, user_id AS "userId", client_id AS "clientId", resource
     `, [hash, code.clientId, code.resource, code.redirect, code.challenge, randomUUID()]);
     return grant ? issuePair(client, grant) : null;
@@ -222,6 +241,9 @@ export async function revokeMcpGrant(pool: Pool, token: string, clientId: string
       WHERE r.hash = $1 AND g.client_id = $2 AND g.resource = $3
       UNION ALL
       SELECT user_id, grant_id FROM mcp_oauth_access WHERE hash = $1 AND client_id = $2 AND resource = $3
+      UNION ALL
+      SELECT g.user_id, g.id FROM mcp_oauth_publication_access a JOIN mcp_oauth_grant g ON g.id = a.grant_id
+      WHERE a.hash = $1 AND g.client_id = $2 AND g.resource = $3
     `, [hash, clientId, resource]);
     if (!owner) return;
     // The same user lock orders rotation, explicit revocation and account changes.
@@ -229,6 +251,76 @@ export async function revokeMcpGrant(pool: Pool, token: string, clientId: string
     if (owner.id) await client.query('DELETE FROM mcp_oauth_grant WHERE id = $1', [owner.id]);
     else await client.query('DELETE FROM mcp_oauth_access WHERE hash = $1 AND grant_id IS NULL', [hash]);
   });
+}
+
+export async function issuePublicationExchange(pool: Pool, mcpResource: string, token: string, challenge: string) {
+  const hash = mcpSecretHash(token);
+  return transaction(pool, async (client) => {
+    const { rows: [owner] } = await client.query<{ user_id: string }>(`
+      SELECT user_id FROM mcp_oauth_access WHERE hash = $1 AND resource = $2
+    `, [hash, mcpResource]);
+    if (!owner || !await lockActiveUser(client, owner.user_id)) return null;
+    // Rotation and revocation also take the user lock. Recheck the bearer after acquiring it.
+    const { rows: [access] } = await client.query<{ id: string | null; clientId: string; publicationConsent: boolean }>(`
+      SELECT g.id, a.client_id AS "clientId", COALESCE(g.publication_consent, false) AS "publicationConsent"
+      FROM mcp_oauth_access a LEFT JOIN mcp_oauth_grant g ON g.id = a.grant_id AND g.refresh_until > clock_timestamp()
+      WHERE a.hash = $1 AND a.resource = $2 AND a.expires_at > clock_timestamp()
+    `, [hash, mcpResource]);
+    if (!access) return null;
+    if (!access.id || !access.publicationConsent) return { status: 'publication_consent_required' } as const;
+    const code = secret();
+    await client.query(`
+      DELETE FROM mcp_oauth_publication_code WHERE hash IN (
+        SELECT hash FROM mcp_oauth_publication_code WHERE grant_id = $1 ORDER BY expires_at DESC OFFSET 15
+      ) OR (grant_id = $1 AND expires_at <= clock_timestamp())
+    `, [access.id]);
+    await client.query(`
+      INSERT INTO mcp_oauth_publication_code (hash, grant_id, challenge, expires_at)
+      VALUES ($1, $2, $3, clock_timestamp() + interval '2 minutes')
+    `, [mcpSecretHash(code), access.id, challenge]);
+    return { status: 'publication_exchange_ready', code, client_id: access.clientId } as const;
+  });
+}
+
+export async function redeemPublicationExchange(pool: Pool, mcpResource: string, clientId: string, code: string, challenge: string) {
+  const hash = mcpSecretHash(code);
+  return transaction(pool, async (client) => {
+    const { rows: [owner] } = await client.query<{ user_id: string }>(`
+      SELECT g.user_id FROM mcp_oauth_publication_code c JOIN mcp_oauth_grant g ON g.id = c.grant_id
+      WHERE c.hash = $1 AND c.challenge = $2 AND g.client_id = $3 AND g.resource = $4
+    `, [hash, challenge, clientId, mcpResource]);
+    if (!owner || !await lockActiveUser(client, owner.user_id)) return null;
+    const { rows: [redeemed] } = await client.query<{ grant_id: string }>(`
+      DELETE FROM mcp_oauth_publication_code c USING mcp_oauth_grant g
+      WHERE c.hash = $1 AND c.challenge = $2 AND c.grant_id = g.id AND g.client_id = $3 AND g.resource = $4
+        AND c.expires_at > clock_timestamp() AND g.publication_consent
+        AND g.refresh_until > clock_timestamp() RETURNING c.grant_id
+    `, [hash, challenge, clientId, mcpResource]);
+    if (!redeemed) return null;
+    await client.query(`
+      DELETE FROM mcp_oauth_publication_access WHERE hash IN (
+        SELECT hash FROM mcp_oauth_publication_access WHERE grant_id = $1 ORDER BY expires_at DESC OFFSET 15
+      ) OR (grant_id = $1 AND expires_at <= clock_timestamp())
+    `, [redeemed.grant_id]);
+    const accessToken = publicationApiTokenPrefix + secret();
+    const { rows: [issued] } = await client.query<{ lifetime: number }>(`
+      INSERT INTO mcp_oauth_publication_access (hash, grant_id, expires_at)
+      SELECT $1, id, LEAST(refresh_until, clock_timestamp() + $3 * interval '1 second')
+      FROM mcp_oauth_grant WHERE id = $2
+      RETURNING GREATEST(0, FLOOR(EXTRACT(epoch FROM expires_at - statement_timestamp())))::integer AS lifetime
+    `, [mcpSecretHash(accessToken), redeemed.grant_id, publicationAccessLifetime]);
+    return issued ? { access_token: accessToken, token_type: 'Bearer', expires_in: issued.lifetime } : null;
+  });
+}
+
+export async function readPublicationApiUser(pool: Pool, mcpResource: string, token: string) {
+  const { rows: [owner] } = await pool.query<{ user_id: string }>(`
+    SELECT g.user_id FROM mcp_oauth_publication_access a JOIN mcp_oauth_grant g ON g.id = a.grant_id
+    JOIN "user" AS u ON u.id = g.user_id
+    WHERE a.hash = $1 AND g.resource = $2 AND g.publication_consent AND g.refresh_until > clock_timestamp()
+      AND a.expires_at > clock_timestamp() AND u.active AND u."emailVerified"
+  `, [mcpSecretHash(token), mcpResource]);
+  return owner?.user_id;
 }
 
 interface TokenIdentity extends Grant {

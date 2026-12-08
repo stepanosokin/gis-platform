@@ -1,6 +1,6 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
-import { mcpLoginTool } from './mcp-auth-contract.js';
+import { mcpLoginTool, mcpOpaqueSecretPattern, publicationExchangePath, publicationReaderPath } from './mcp-auth-contract.js';
 
 const recoveryInstructions =
   'После отмены входа или отказа в разрешении оболочки сообщи, на каком шаге остановился вход, и продолжи публичное чтение. ' +
@@ -22,7 +22,8 @@ export function codexCliLoginGuidance(resource: URL) {
   if (resource.href !== 'https://api-geodata.hse.ru/mcp') return undefined;
   return 'В Codex покажи пользователю команду `codex mcp login api-geodata-hse-ru` и предложи выполнить её в терминале. ' +
     'Если подключение в Codex сохранено под другим именем, пользователь подставляет это имя. ' +
-    'Пользователь запускает команду сам и завершает вход в браузере.';
+    'Если доступен интерактивный терминал с отдельным от модели выводом, запусти штатную команду и попроси пользователя завершить вход в браузере. ' +
+    'Иначе пользователь запускает команду в своём терминале и завершает вход.';
 }
 
 function signInInstructions(resource: URL) {
@@ -47,16 +48,40 @@ export function signInCatalogGuidance(resource: URL, loginToolAvailable: boolean
   return [addresses, ...(loginToolAvailable ? [requestPrompt] : []), signInInstructions(resource)].join(' ');
 }
 
-export function registerMcpSignIn(server: McpServer, resource: URL, signedIn: boolean) {
+export function registerMcpSignIn(server: McpServer, resource: URL, mcpToken?: string) {
+  const signedIn = mcpToken !== undefined;
+  const readerUrl = resource.origin + publicationReaderPath;
   server.registerTool(mcpLoginTool, {
     description: 'Проверить, нужен ли штатный вход в GIS Platform для текущего MCP-подключения. ' +
-      'Вызывай после явного согласия пользователя на вход.',
-    annotations: { readOnlyHint: true },
-    inputSchema: z.strictObject({}),
-  }, () => {
-    const result = { status: signedIn ? 'signed_in' : 'sign_in_required', resource: resource.href, issuer: resource.origin };
+      'После входа передай challenge S256 от локального клиента чтения, чтобы получить одноразовый код для HTTP API.',
+    annotations: { readOnlyHint: !signedIn },
+    inputSchema: z.strictObject({ challenge: z.string().regex(mcpOpaqueSecretPattern).optional() }),
+  }, async ({ challenge }) => {
+    if (challenge && mcpToken) {
+      const response = await fetch(new URL(publicationExchangePath, 'http://access:3000'), {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(3000),
+        headers: { Authorization: `Bearer ${mcpToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ challenge }),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error('Не удалось начать обмен для HTTP API. Проверьте состояние подключения к GIS Platform.');
+      }
+      const exchange = await response.json();
+      if (exchange.status === 'publication_exchange_ready') {
+        const result = { ...exchange, reader_url: readerUrl };
+        return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }] };
+      }
+      const result = { status: 'publication_consent_required', resource: resource.href, issuer: resource.origin };
+      const text = 'Ваше согласие охватывает MCP. Для чтения через HTTP API выполните штатный вход заново ' +
+        'и подтвердите доступ к каталогу и HTTP API в браузере. ' + signInInstructions(resource);
+      return { structuredContent: result, content: [{ type: 'text', text }, { type: 'text', text: JSON.stringify(result) }] };
+    }
+    const result = { status: signedIn ? 'signed_in' : 'sign_in_required', resource: resource.href, issuer: resource.origin,
+      ...(signedIn && { reader_url: readerUrl }) };
     const text = signedIn
-      ? 'Клиент уже авторизован. Повтори исходный запрос с теми же параметрами.'
+      ? 'Клиент уже авторизован. Для чтения через HTTP API подготовь S256 challenge в локальном клиенте ' +
+        'по reader_url и вызови request_login с challenge. Храни verifier и токен в клиенте вне диалога.'
       : signInInstructions(resource);
     return { structuredContent: result, content: [{ type: 'text', text }, { type: 'text', text: JSON.stringify(result) }] };
   });

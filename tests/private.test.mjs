@@ -39,7 +39,7 @@ test('MCP OAuth advertises the deployed issuer and exact resource through the pu
   assert.equal(metadata.authorization_endpoint, `${gateway}/account/oauth/authorize`);
   assert.equal(metadata.token_endpoint, `${gateway}/api/auth/oauth/token`);
   assert.equal(metadata.revocation_endpoint, `${gateway}/api/auth/oauth/revoke`);
-  assert.deepEqual(metadata.grant_types_supported, ['authorization_code', 'refresh_token']);
+  assert.deepEqual(metadata.grant_types_supported, ['authorization_code', 'refresh_token', 'urn:gis:oauth:publication-exchange']);
   assert.deepEqual(metadata.code_challenge_methods_supported, ['S256']);
   assert.equal(metadata.authorization_response_iss_parameter_supported, true);
   assert.equal(metadata.client_id_metadata_document_supported, true);
@@ -70,6 +70,125 @@ async function mcpConsent(cookie) {
   assert.equal(accepted.status, 303);
   return flow.exchange(accepted.headers.get('Location'));
 }
+
+test('MCP OAuth grants separate publication API access after explicit browser consent', async () => {
+  const email = 'publication-exchange@example.test';
+  await register(email, password);
+  const cookie = await signIn(email, password);
+  cli(['access', 'grant', 'private-places', '--email', email]);
+
+  const old = await mcpConsent(cookie);
+  const verifier = randomBytes(32).toString('base64url');
+  const challenge = tokenDigest(verifier);
+  const offer = (accessToken, modern = true) => (modern
+    ? Promise.resolve(connectModernMcp(gateway, bearer(accessToken).headers))
+    : connectMcp(gateway, bearer(accessToken).headers)).then((mcp) =>
+    mcp('tools/call', { name: 'request_login', arguments: { challenge } }));
+  async function catalogStatus(accessToken, status) {
+    const response = await modernMcpRequest(gateway, 'tools/call', {
+      params: { name: 'list_publications' }, headers: bearer(accessToken).headers,
+    });
+    assert.equal(response.status, status);
+    if (status === 401) {
+      assert.match(response.headers.get('WWW-Authenticate'), /error="invalid_token"/);
+      await response.body?.cancel();
+    } else {
+      const { result } = JSON.parse(await responseMessage(response));
+      assert.ok(result.structuredContent.publications.some(({ id }) => id === 'private-places'));
+    }
+  }
+  assert.equal((await offer(old.access_token)).structuredContent?.status, 'publication_consent_required');
+
+  const flow = await startMcpAuthorization(`${gateway}/mcp`, callback);
+  const consent = await request(flow.authorizationUrl, { headers: { Cookie: cookie } });
+  assert.match(await consent.text(), /HTTP API/);
+  const approved = await authorizeMcp(flow.authorizationUrl, cookie, { decision: 'allow_publications' });
+  assert.equal(approved.status, 303);
+  const initial = await flow.exchange(approved.headers.get('location'));
+
+  const result = await offer(initial.access_token, false);
+  const prepared = result.structuredContent;
+  assert.equal(prepared.status, 'publication_exchange_ready');
+  assert.equal(prepared.resource, `${gateway}/publication-api`);
+  assert.equal(prepared.token_endpoint, `${gateway}/api/auth/oauth/token`);
+  assert.equal(prepared.reader_url, `${gateway}/mcp/publication-reader.mjs`);
+  for (const secret of [initial.access_token, initial.refresh_token, verifier]) {
+    assert.equal(JSON.stringify(result).includes(secret), false);
+  }
+  const redeem = (code, overrides = {}) => request('/api/auth/oauth/token', {
+    method: 'POST', body: new URLSearchParams({
+      grant_type: 'urn:gis:oauth:publication-exchange', code, code_verifier: verifier,
+      resource: prepared.resource, client_id: prepared.client_id, ...overrides,
+    }),
+  });
+  for (const overrides of [
+    { resource: `${gateway}/mcp` },
+    { client_id: codexMetadata },
+    { code_verifier: randomBytes(32).toString('base64url') },
+  ]) {
+    assert.equal((await redeem(prepared.code, overrides)).status, 400);
+  }
+  const responses = await Promise.all([redeem(prepared.code), redeem(prepared.code)]);
+  assert.deepEqual(responses.map(({ status }) => status).sort(), [200, 400]);
+  const tokenResponse = responses.find(({ ok }) => ok);
+  assert.equal(tokenResponse.headers.get('cache-control'), 'no-store');
+  const { access_token: apiToken, scope } = await tokenResponse.json();
+  assert.equal(scope, 'publication:read');
+  assert.ok(typeof apiToken === 'string' && apiToken !== initial.access_token);
+  assert.equal((await request(items, bearer(initial.access_token))).status, 401);
+  await catalogStatus(apiToken, 401);
+  const schema = () => request('/pygeoapi/features/openapi?f=json', bearer(apiToken));
+  const hasPrivate = async () => Object.keys((await (await schema()).json()).paths)
+    .some((path) => path.startsWith('/collections/private-places/'));
+  assert.equal(await hasPrivate(), true);
+  assert.equal((await (await request(items, bearer(apiToken))).json()).id, 'central');
+
+  const asset = await request(prepared.reader_url);
+  assert.equal(asset.status, 200);
+  assert.match(asset.headers.get('content-type'), /^text\/plain/);
+  const readerFile = join(process.env.GIS_TEST_RESULTS, 'publication-reader.mjs');
+  await writeFile(readerFile, await asset.text());
+  const reader = (...args) => {
+    const invocation = spawnSync(process.execPath, [readerFile, ...args], { encoding: 'utf8', windowsHide: true });
+    assert.ifError(invocation.error);
+    assert.equal(invocation.status, 0, invocation.stderr);
+    return JSON.parse(invocation.stdout);
+  };
+  const local = reader('prepare', gateway);
+  const mcp = connectModernMcp(gateway, bearer(initial.access_token).headers);
+  const helperOffer = (await mcp('tools/call', { name: 'request_login', arguments: { challenge: local.challenge } })).structuredContent;
+  assert.equal(helperOffer.status, 'publication_exchange_ready');
+  assert.equal(reader('read', gateway, local.slot, helperOffer.code, helperOffer.client_id, 'GET', items).id, 'central');
+  const saved = reader('prepare', gateway);
+  const fileOffer = (await mcp('tools/call', { name: 'request_login', arguments: { challenge: saved.challenge } })).structuredContent;
+  const output = join(process.env.GIS_TEST_RESULTS, 'publication-reader-output.json');
+  assert.equal(reader('read', gateway, saved.slot, fileOffer.code, fileOffer.client_id, 'GET', items, output).status, 200);
+  assert.equal(JSON.parse(await readFile(output, 'utf8')).id, 'central');
+
+  const refreshed = await refreshMcp(initial.refresh_token);
+  assert.equal(refreshed.status, 200);
+  const renewed = await refreshed.json();
+  await catalogStatus(initial.access_token, 401);
+  await catalogStatus(renewed.access_token, 200);
+  assert.equal((await request(items, bearer(apiToken))).status, 200);
+  const second = (await offer(renewed.access_token)).structuredContent;
+  assert.equal(second.status, 'publication_exchange_ready');
+  assert.equal((await redeem(second.code)).status, 200);
+  await catalogStatus(renewed.access_token, 200);
+
+  cli(['access', 'revoke', 'private-places', '--email', email]);
+  assert.equal(await hasPrivate(), false);
+  assert.equal((await request(items, bearer(apiToken))).status, 403);
+  cli(['access', 'grant', 'private-places', '--email', email]);
+  const pending = (await offer(renewed.access_token)).structuredContent;
+  const revoked = await request('/api/auth/oauth/revoke', {
+    method: 'POST', body: new URLSearchParams({ client_id: prepared.client_id, token: renewed.refresh_token }),
+  });
+  assert.equal(revoked.status, 200);
+  await catalogStatus(renewed.access_token, 401);
+  assert.equal((await request(items, bearer(apiToken))).status, 401);
+  assert.equal((await redeem(pending.code)).status, 400);
+});
 
 test('shared MCP Feature links use the recipient’s permissions on each request', async () => {
   const publication = 'private-places';
@@ -607,7 +726,7 @@ test('MCP OAuth lets a browser-confirmed user read with current permissions on b
   assert.equal(consent.status, 200);
   assert.match(consent.headers.get('Content-Security-Policy'), /; form-action 'self' http:\/\/127\.0\.0\.1:8765;/);
   assert.equal(consent.headers.get('Referrer-Policy'), 'same-origin');
-  assert.match(await consent.text(), /<button name="decision" value="allow">Authorize<\/button>/);
+  assert.match(await consent.text(), /<button name="decision" value="allow_publications">Authorize catalog and HTTP API<\/button>/);
   assert.equal((await authorizeMcp(flow.authorizationUrl, cookie, {}, 'https://other.example.test')).status, 403);
   const denied = await authorizeMcp(flow.authorizationUrl, cookie, { decision: 'deny' });
   assert.equal(denied.status, 303);
@@ -644,6 +763,7 @@ test('MCP OAuth lets a browser-confirmed user read with current permissions on b
       status: 'signed_in',
       resource: `${gateway}/mcp`,
       issuer: gateway,
+      reader_url: `${gateway}/mcp/publication-reader.mjs`,
     });
     const signedInResult = await mcp('tools/call', { name: 'list_publications' });
     const signedIn = signedInResult.structuredContent;

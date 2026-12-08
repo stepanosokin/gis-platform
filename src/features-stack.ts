@@ -29,7 +29,7 @@ import { hasMcp, mcpLoopbackBinds, mcpPublications, mcpReadPort, mcpUrl, publica
 import { supportsWebMap, webMapAssets, webMapConsentPath, webMapDescriptor, webMapDescriptorPath, webMapDevicePath, webMapPath,
   webMapTokenPath } from './web-map-contract.js';
 import { mcpAuthorizationMetadata, mcpAuthorizePath, mcpIdentityHeader, mcpProtectedResource,
-  mcpRevokePath, mcpTokenPath } from './mcp-auth-contract.js';
+  mcpRevokePath, mcpTokenPath, publicationReaderPath } from './mcp-auth-contract.js';
 import { builtInProviderId, builtInProviderRoot, hasGeoJson, hasProtocolMetadata, managedProviderRuns, needsMetadataService, pinnedImage,
   postgisConnectionsForProvider, postgisSecretName, postgisSource,
   providerBasePath, providerProtocols, providerRoot, providerRouteOwner, providerRoutes, providerServiceName as serviceName, publicationEntries, publicationRoot, publicationsForProvider,
@@ -319,7 +319,7 @@ ${staticPage('home', '/', 'platform-landing.html')}`;
     ? staticPage('builtInProvider', `${instanceRoot} ${instanceRoot}/`, 'built-in-provider.html') : '';
   const mcp = mcpHost ? `
 	@mcp {
-		path /mcp${mcpHost}
+		path /mcp${config.auth ? ` ${publicationReaderPath}` : ''}${mcpHost}
 	}
 	handle @mcp {
 		reverse_proxy mcp:3000 {

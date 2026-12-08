@@ -7,8 +7,19 @@ export const mcpReadScope = 'mcp:read';
 export const mcpLoginTool = 'request_login';
 export const mcpIdentityPath = '/internal/mcp/identity';
 export const mcpIdentityHeader = 'X-GIS-MCP-Identity';
+export const publicationExchangePath = '/internal/mcp/publication-exchange';
+export const publicationReaderPath = '/mcp/publication-reader.mjs';
+export const publicationApiPath = '/publication-api';
+export const publicationApiGrant = 'urn:gis:oauth:publication-exchange';
+export const publicationApiScope = 'publication:read';
+export const publicationApiTokenPrefix = 'gis-publication-';
 export const mcpLocalClient = 'gis-platform-local';
 export const mcpOpaqueSecretPattern = /^[A-Za-z0-9_-]{43}$/;
+
+export function isPublicationApiToken(token: string) {
+  return token.startsWith(publicationApiTokenPrefix) &&
+    mcpOpaqueSecretPattern.test(token.slice(publicationApiTokenPrefix.length));
+}
 
 export function mcpBearerToken(authorization: string | null | undefined) {
   const token = authorization && /^Bearer (\S+)$/i.exec(authorization)?.[1];
