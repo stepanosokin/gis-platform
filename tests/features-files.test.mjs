@@ -4,7 +4,6 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
-import { connectMcp, connectModernMcp } from './mcp-client.mjs';
 
 const filename = process.env.GIS_TEST_CONFIG;
 const gateway = process.env.GIS_TEST_PUBLIC_URL;
@@ -108,12 +107,8 @@ test('GeoParquet WKB returns explicit IDs and intersects a bbox that does not co
   assert.equal(polygon.geometry.type, 'Polygon');
   const { body: during } = await get(items, { datetime: '2026-01-02T00:00:00Z/..' });
   assert.deepEqual(during.features.map(({ id }) => id), ['crossing', 'area/with-hole', 'timeless']);
-  for (const mcp of [await connectMcp(gateway), connectModernMcp(gateway)]) {
-    const result = await mcp('tools/call', { name: 'query_features', arguments: {
-      publication_id: 'parquet-places', bbox: [38, 55, 39, 56], datetime: '2026-01-02T00:00:00Z/..',
-    } });
-    assert.deepEqual(result.structuredContent.features.map(({ id }) => id), ['crossing']);
-  }
+  const { body: filtered } = await get(items, { bbox: '38,55,39,56', datetime: '2026-01-02T00:00:00Z/..' });
+  assert.deepEqual(filtered.features.map(({ id }) => id), ['crossing']);
   const { body: rejectedFilter } = await get(items, { filter: "key = 'crossing'" }, 400);
   assert.match(rejectedFilter.description, /CQL2/);
   const { body: details } = await get('/collections/parquet-places');
@@ -123,7 +118,7 @@ test('GeoParquet WKB returns explicit IDs and intersects a bbox that does not co
   assert.equal(api.paths[items].post, undefined);
 });
 
-test('MCP Features observes configurable page sizes and returns only whole records within the byte limit', async () => {
+test('Features HTTP uses configured default and maximum page sizes', async () => {
   const features = [
     ['a', 38, 'é'.repeat(310)], ['b', 38, 'é'.repeat(310)], ['c', 38, 'é'.repeat(310)],
     ['large', 39, 'é'.repeat(1100)],
@@ -138,33 +133,9 @@ test('MCP Features observes configurable page sizes and returns only whole recor
   const items = '/collections/byte-places/items';
   assert.equal((await get(items)).body.features.length, 1);
   assert.equal((await get(items, { limit: 10000 })).body.features.length, 2);
-  let reference;
-  for (const mcp of [await connectMcp(gateway), connectModernMcp(gateway)]) {
-    const query = async (args) => {
-      const result = await mcp('tools/call', { name: 'query_features', arguments: args });
-      assert.notEqual(result.isError, true, result.content[0]?.text);
-      const page = result.structuredContent;
-      assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 1024);
-      return page;
-    };
-    const pages = [await query({ publication_id: 'byte-places', bbox: [37.5, 55, 38.5, 57], limit: 10000 })];
-    while (pages.at(-1).next_cursor) {
-      assert.ok(pages.length < 4);
-      pages.push(await query({ cursor: pages.at(-1).next_cursor }));
-    }
-    assert.deepEqual(pages.map(({ features }) => features.map(({ id }) => id)), [['a'], ['b'], ['c']]);
-    assert.deepEqual(pages.flatMap(({ features }) => features), features.slice(0, 3));
-    const oversized = await query({ publication_id: 'byte-places', bbox: [38.9, 55, 39.1, 57] });
-    assert.deepEqual(oversized.features, []);
-    assert.equal(oversized.incomplete, true);
-    assert.match(oversized.message, /предел/);
-    assert.ok(oversized.url.startsWith(gateway));
-    if (reference) assert.deepEqual(pages, reference);
-    else reference = pages;
-  }
 });
 
-test('MCP Features continues when a provider collection has a lower item limit', async () => {
+test('Features HTTP reads pages when a collection has a lower item limit', async () => {
   const revision = apply(yaml());
   const nativeConfig = join(process.env.GIS_STATE_DIR, 'plans', revision, 'pygeoapi.yml');
   const original = readFileSync(nativeConfig, 'utf8');
@@ -191,16 +162,10 @@ test('MCP Features continues when a provider collection has a lower item limit',
   try {
     writeFileSync(nativeConfig, JSON.stringify(configured));
     await restartProvider();
-    assert.deepEqual((await get(items, { limit: 2 })).body.features.map(({ id }) => id), ['reference']);
-    for (const mcp of [await connectMcp(gateway), connectModernMcp(gateway)]) {
-      const query = (args) => mcp('tools/call', { name: 'query_features', arguments: args });
-      const first = (await query({ publication_id: 'places', limit: 2 })).structuredContent;
-      assert.deepEqual(first.features.map(({ id }) => id), ['reference']);
-      assert.ok(first.next_cursor);
-      const second = (await query({ cursor: first.next_cursor })).structuredContent;
-      assert.deepEqual(second.features.map(({ id }) => id), ['crossing']);
-      assert.equal(second.next_cursor, undefined);
-    }
+    const first = (await get(items, { limit: 2 })).body;
+    assert.deepEqual(first.features.map(({ id }) => id), ['reference']);
+    const second = (await get(items, { limit: 2, offset: 1 })).body;
+    assert.deepEqual(second.features.map(({ id }) => id), ['crossing']);
   } finally {
     writeFileSync(nativeConfig, original);
     await restartProvider();

@@ -24,7 +24,7 @@ import { healthUrl, publicationChecks, publicationHealth } from './publication-h
 import { GatewayTlsError, gatewayTlsFiles, gatewayTlsProbe, inspectGatewayTls } from './gateway-tls.js';
 import { caddyRevisionRoot, caddyRoot, caddyRuntimeDirectory, gatewayAdminSocket, gatewayRuntimeConfig, gatewayStateDirectory, liveGatewayFile,
   mcpRuntimeDirectory, prepareLiveGateway, selectGatewayRuntime } from './gateway-runtime.js';
-import { hasMcp, mcpLoopbackBinds, mcpPublications, mcpReadPort, mcpUrl, publicationOperationPath,
+import { hasMcp, mcpLoopbackBinds, mcpPublications, mcpUrl,
   type McpConfiguration } from './mcp-config.js';
 import { supportsWebMap, webMapAssets, webMapConsentPath, webMapDescriptor, webMapDescriptorPath, webMapDevicePath, webMapPath,
   webMapTokenPath } from './web-map-contract.js';
@@ -445,66 +445,6 @@ ${config.auth ? publicationRoutes(protectedIds, false) + publicationRoutes(publi
 		header @switching Cache-Control no-store
 		header @switching Content-Type application/json
 		respond @switching \`{"code":"ServiceUnavailable"}\` 503`;
-  const mcpEntries = mcp ? mcpPublications(config) : [];
-  const mcpMartinPaths = mcpEntries.filter(({ protocol }) => protocol === 'mvt').map(({ url }) => new URL(url).pathname);
-  const mcpDggsPaths = mcpEntries.filter(({ protocol }) => protocol === 'dggs')
-    .map(({ url }) => new URL(url).pathname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  const mcpPaths = [...new Set([...mcpEntries
-    .flatMap(({ url, protocol }) => {
-      const collection = new URL(url).pathname;
-      if (protocol === 'mvt') return [collection];
-      if (protocol === 'maps') return [collection, `${collection}/map`];
-      if (protocol === 'dggs') return [`${collection}/dggs`, `${collection}/dggs/h3`, `${collection}${dggsDataRoute}`];
-      if (protocol === 'tiles') {
-        const root = collection.slice(0, collection.lastIndexOf('/collections/'));
-        return [`${collection}/tiles/${matrixSet}`, `${collection}/tiles/${matrixSet}/*`,
-          `${root}/TileMatrixSets/${matrixSet}`, `${root}/tileMatrixSets/${matrixSet}`];
-      }
-      if (protocol !== 'features') return [];
-      const items = `${collection}/items`;
-      return config.featuresLimits ? [items, `${items}/*`] : [`${items}/*`];
-    }), ...mcpEntries.flatMap(({ url, operations }) => (operations ?? []).map((operation) => publicationOperationPath(url, operation)))])];
-  const mcpPostPaths = mcp && config.featuresLimits ? publications
-    .filter(([, publication]) => publication.protocol === 'features' && postgisSource(config, publication.source))
-    .map(([id, publication]) => `${new URL(publicationUrl(config, id, publication)).pathname}/items`) : [];
-  const mcpReadGateway = mcpPaths.length ? `
-http://:${mcpReadPort} {
-	@mcpRead {
-		method GET
-		path ${mcpPaths.join(' ')}
-	}
-${mcpMartinPaths.length ? `	@mcpMartinTile {
-		method GET
-		path_regexp ^(?:${mcpMartinPaths.join('|')})${xyzTileRoute}$
-	}` : ''}
-${mcpDggsPaths.length ? `	@mcpDggsZone {
-		method GET
-		path_regexp ^(?:${mcpDggsPaths.join('|')})${dggsDataRoute}/[0-9a-f]{15}(/data)?$
-	}` : ''}
-${mcpPostPaths.length ? `	@mcpQueryPost {
-		method POST
-		header Content-Type application/json
-		path ${mcpPostPaths.join(' ')}
-	}` : ''}
-	route {
-${switchingGate}
-		request_header -Authorization
-		request_header -Cookie
-		vars @mcpRead gis_mcp_read_allowed true
-		${mcpMartinPaths.length ? 'vars @mcpMartinTile gis_mcp_read_allowed true' : ''}
-		${mcpDggsPaths.length ? 'vars @mcpDggsZone gis_mcp_read_allowed true' : ''}
-		${mcpPostPaths.length ? 'vars @mcpQueryPost gis_mcp_read_allowed true' : ''}
-		@mcpReadAllowed vars gis_mcp_read_allowed true
-		handle @mcpReadAllowed {
-			route {
-${routes}
-			}
-		}
-		respond 404
-	}
-${errors}
-}
-` : '';
   return `{
 	admin off${tlsOptions}
 	log {
@@ -544,7 +484,6 @@ ${routes}
 	}
 ${errors}
 }
-${mcpReadGateway}
 `;
 }
 
@@ -993,16 +932,8 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
     await writeFile(join(revisionDirectory, 'platform-landing-mcp.html'), landingPage(landing, null, true));
     const mcp: McpConfiguration = {
       origin: new URL(config.publicUrl).origin, catalogVersion: 2,
-      publications: mcpPublications(config).map(({ operations: _, ...publication }) => publication),
-      adapters: Object.fromEntries(Object.entries(config.providers ?? {}).flatMap(([id, provider]) =>
-        provider.mcp_adapter ? [[id, provider.mcp_adapter.operations]] : [])),
-      featuresLimits: config.featuresLimits,
-      mapsRead: true,
-      featureResources: true,
-      tilesRead: true,
-      mvtRead: true,
+      publications: mcpPublications(config),
       webMaps: true,
-      dggsRead: true,
       ...(config.auth && { oauthResource: mcpResource }),
     };
     await writeFile(join(revisionDirectory, 'mcp.json'), JSON.stringify(mcp));

@@ -386,46 +386,25 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
     });
   });
 
-  await t.test('MCP returns canonical Martin TileJSON and addresses XYZ tiles on both versions', async () => {
-    const clients = [await connectMcp(gateway, undefined, 30_000), connectModernMcp(gateway, undefined, 30_000)];
+  await t.test('MCP catalog points to the canonical legacy Martin route on both versions', async () => {
     const url = gateway + '/mvt/observations';
-    const observations = (name, args = {}) => ({ name, arguments: { publication_id: 'observations', ...args } });
-    const expectedTileJson = await (await request('/mvt/observations')).json();
-    const knownFeature = (await features('/mvt/observations/1/1/0', 'observations'))[0];
-    assert.equal(knownFeature.properties.id, 'row-1');
-    for (const client of clients) {
-      const call = (name, args) => client('tools/call', observations(name, args));
-      const description = await call('describe_publication');
-      assert.deepEqual(description.structuredContent.tools, ['get_tilejson', 'get_xyz_tile']);
-      const catalog = await client('tools/call', { name: 'list_publications', arguments: { operation: 'get_tilejson' } });
+    for (const client of [await connectMcp(gateway), connectModernMcp(gateway)]) {
+      const catalog = await client('tools/call', { name: 'list_publications', arguments: { protocol: 'mvt' } });
       assert.deepEqual(catalog.structuredContent.publications.map(({ id }) => id), ['observations']);
-      const { structuredContent: document } = await call('get_tilejson');
-      assert.equal(document.url, url);
-      assert.deepEqual(document.tilejson.tiles, [url + '/{z}/{x}/{y}']);
-      assert.deepEqual(document.tilejson.vector_layers, expectedTileJson.vector_layers);
-      const tile = await call('get_xyz_tile', { z: 1, x: 1, y: 0 });
-      assert.equal(tile.structuredContent.url, url + '/1/1/0');
-      assert.match(tile.structuredContent.media_type, /^application\/(vnd\.mapbox-vector-tile|x-protobuf)$/);
-      assert.equal(tile.structuredContent.empty, false);
-      const empty = await call('get_xyz_tile', { z: 2, x: 0, y: 1 });
-      assert.equal(empty.structuredContent.url, url + '/2/0/1');
-      assert.equal(empty.structuredContent.empty, true);
-      for (const [name, values] of [['z', { z: -1 }], ['z', { z: 100 }], ['x', { x: 2 }],
-        ['y', { y: 0.5 }], ['y', { y: -1 }], ['x', { z: 33, x: 4294967296 }], ['y', { z: 33, y: 4294967296 }]]) {
-        const invalid = await call('get_xyz_tile', { z: 1, x: 0, y: 0, ...values });
-        assert.equal(invalid.isError, true);
-        assert.match(invalid.content[0].text, new RegExp(`\\b${name}\\b`));
-      }
+      const { structuredContent: publication } = await client('tools/call', {
+        name: 'describe_publication', arguments: { publication_id: 'observations' },
+      });
+      assert.equal(publication.url, url);
+      assert.equal(publication.openapi_url, null);
     }
+    const document = await (await request(url)).json();
+    assert.deepEqual(document.tiles, [url + '/{z}/{x}/{y}']);
+    assert.equal((await features('/mvt/observations/1/1/0', 'observations'))[0].properties.id, 'row-1');
+    await request('/mvt/observations/2/0/1', 204);
     docker('stop', database);
     try {
-      for (const client of clients) {
-        for (const call of [observations('get_tilejson'), observations('get_xyz_tile', { z: 1, x: 1, y: 0 })]) {
-          const unavailable = await client('tools/call', call);
-          assert.equal(unavailable.isError, true);
-          assert.match(unavailable.content[0].text, /HTTP 503/);
-        }
-      }
+      await request(url, 503);
+      await request(url + '/1/1/0', 503);
     } finally {
       docker('start', database);
       await waitForDatabase();
@@ -659,21 +638,14 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
     const { access_token: accessToken } = await oauth.exchange(approved.headers.get('location'));
     const credentials = { Authorization: `Bearer ${accessToken}` };
     const clients = [await connectMcp(gateway, credentials), connectModernMcp(gateway, credentials)];
-    const calls = clients.map((client) => (name, args = {}) => client('tools/call', { name,
-      arguments: { publication_id: id, ...args } }));
-    for (const call of calls) {
-      const description = (await call('describe_publication')).structuredContent;
-      const styleUrl = description.protocol_metadata.style_url;
-      assert.equal(styleUrl, gateway + paths[2]);
-      const deliveredStyle = await request(new URL(styleUrl).pathname, 200, { headers: bearer });
-      assert.equal((await deliveredStyle.json()).sprite, `${gateway}${root}/resources/markers`);
-      const tilejson = (await call('get_tilejson')).structuredContent;
-      assert.equal(tilejson.url, gateway + root);
-      assert.equal(tilejson.tilejson.vector_layers[0].id, id);
-      const tile = (await call('get_xyz_tile', { z: 1, x: 1, y: 0 })).structuredContent;
-      assert.equal(tile.url, gateway + paths[1]);
-      assert.equal(tile.empty, false);
+    const describe = (client, publication_id) => client('tools/call', {
+      name: 'describe_publication', arguments: { publication_id },
+    });
+    for (const client of clients) {
+      assert.equal((await describe(client, id)).structuredContent.url, gateway + root);
     }
+    const tilejson = await (await request(root, 200, { headers: bearer })).json();
+    assert.equal(tilejson.vector_layers[0].id, id);
     const canonical = await (await request(paths[2], 200, { headers: bearer })).json();
     assert.equal(canonical.sources.points.url, gateway + root);
     assert.equal(canonical.sources.related.data, `${gateway}${root}/resources/reference.geojson`);
@@ -952,14 +924,12 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
 
     cli('access', 'revoke', id, '--email', email);
     await verifyAccess(403);
-    for (const call of calls) {
-      for (const [name, args] of [['describe_publication', {}], ['get_tilejson', {}], ['get_xyz_tile', { z: 1, x: 1, y: 0 }]]) {
-        const hidden = await call(name, args);
-        const unknown = await call(name, { ...args, publication_id: 'unknown-martin' });
-        assert.equal(hidden.isError, true);
-        assert.deepEqual(hidden.content, unknown.content);
-        assert.match(hidden.content[0].text, /Публикация не найдена/);
-      }
+    for (const client of clients) {
+      const hidden = await describe(client, id);
+      const unknown = await describe(client, 'unknown-martin');
+      assert.equal(hidden.isError, true);
+      assert.deepEqual(hidden.content, unknown.content);
+      assert.match(hidden.content[0].text, /Публикация не найдена/);
     }
     cli('access', 'grant', id, '--email', email);
     assert.equal((await auth('tokens/revoke', { id: tokenId }, cookie)).status, 204);
@@ -1103,15 +1073,6 @@ test('Martin publishes explicit PostGIS sources through canonical gateway URLs',
       'Independent PostGIS');
     assert.deepEqual(Buffer.from(await (await request('/mvt/file-tile/0/0/0')).arrayBuffer()), archiveTile);
     assert.equal((await request('/mvt/file-tile/1/0/0', 204)).body, null);
-    for (const client of [await connectMcp(gateway), connectModernMcp(gateway)]) {
-      const tile = (z) => client('tools/call', { name: 'get_xyz_tile', arguments: { publication_id: 'file-tile', z, x: 0, y: 0 } });
-      const found = await tile(0);
-      assert.equal(found.structuredContent.media_type, 'image/png');
-      assert.equal(found.structuredContent.empty, false);
-      const empty = await tile(1);
-      assert.equal(empty.structuredContent.media_type, 'image/png');
-      assert.equal(empty.structuredContent.empty, true);
-    }
   });
 
   await t.test('one Martin reads both databases for MVT and Tiles alongside its MBTiles archive', async () => {

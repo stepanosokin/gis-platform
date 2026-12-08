@@ -4,14 +4,8 @@ import { bearerAuthChallengeResponse, createMcpHandler, McpServer, OAuthError, O
   verifyBearerToken } from '@modelcontextprotocol/server';
 import express from 'express';
 import { catalogInstructions, registerCatalogTools } from './mcp-catalog.js';
-import { registerFeatureResources, registerFeaturesTool, registerQueryFeaturesTool } from './mcp-features.js';
-import { registerMapTool } from './mcp-maps.js';
-import { registerTilesTools } from './mcp-tiles.js';
-import { registerMartinTools } from './mcp-martin.js';
-import { registerDggsTools } from './mcp-dggs.js';
-import { registerAdapterTools } from './mcp-adapter.js';
 import { mcpBearerToken, mcpIdentityPath, mcpProtectedResource, mcpReadScope } from './mcp-auth-contract.js';
-import { readRuntimeSettings, signInResource, visiblePublications, webMapTemplatePublications,
+import { readRuntimeSettings, visiblePublications, webMapTemplatePublications,
   type RuntimeSettings } from './mcp-runtime.js';
 import { codexCliLoginGuidance, registerMcpSignIn, signInCatalogGuidance, signInRequestPrompt } from './mcp-sign-in.js';
 import { legacyToolChangeStream, limitToolStreams, toolChanges, type ToolAudience } from './mcp-notifications.js';
@@ -35,35 +29,19 @@ const changes = toolChanges(authorize);
 const maxToolStreams = 128;
 const withToolStream = limitToolStreams(maxToolStreams);
 
-async function unavailableToolName(era: 'modern' | 'legacy', request?: Request) {
-  if (era === 'modern') {
-    return request?.headers.get('Mcp-Method') === 'tools/call' ? request.headers.get('Mcp-Name') : undefined;
-  }
-  // The stateless SDK factory receives the forwarded request after size and era classification.
-  const call = await request?.clone().json().catch(() => undefined);
-  return call?.method === 'tools/call' ? call.params?.name : undefined;
-}
-
-const handler = createMcpHandler(async ({ era, authInfo, requestInfo }) => {
+const handler = createMcpHandler(async ({ era, authInfo }) => {
   const { settings } = audienceContext.getStore()!;
-  const { reading, featuresLimits } = settings;
-  const featureResourceAuthority = settings.featureResources ? new URL(settings.origin).host : undefined;
   const visible = visiblePublications(settings, authInfo);
-  const signIn = signInResource(settings, visible);
+  const signIn = settings.resource;
   const registrationUrl = settings.resource && settings.registrationEnabled === true
     ? new URL('/account/register', settings.resource).href : undefined;
   const instructions = catalogInstructions(!!registrationUrl);
   const server = new McpServer({ name: 'GIS Platform', version: '0.1.0' }, {
-    capabilities: { tools: { ...(settings.revision && { listChanged: true }) },
-      ...(featureResourceAuthority && { resources: { listChanged: false } }) },
+    capabilities: { tools: { ...(settings.revision && { listChanged: true }) } },
     supportedProtocolVersions: era === 'legacy' ? [legacyVersion] : supportedVersions,
     ...(settings.resource && { instructions: signIn ? `${instructions} ${signInRequestPrompt}` : instructions }),
   });
-  const features = visible.filter(({ protocol }) => protocol === 'features');
-  const proof = authInfo?.extra?.confirmation;
-  const confirmation = typeof proof === 'string' ? proof : undefined;
-  registerCatalogTools(server, visible, reading, {
-    confirmation,
+  registerCatalogTools(server, visible, {
     signInGuidance: settings.resource && !authInfo ? signInCatalogGuidance(settings.resource, !!signIn) : undefined,
     catalogLoginGuidance: settings.resource && !authInfo ? codexCliLoginGuidance(settings.resource) : undefined,
     registrationUrl,
@@ -71,26 +49,6 @@ const handler = createMcpHandler(async ({ era, authInfo, requestInfo }) => {
   if (signIn) registerMcpSignIn(server, signIn, authInfo?.token);
   const webMaps = webMapTemplatePublications(settings, visible);
   if (webMaps.length) registerWebMapTemplate(server, webMaps, settings.origin);
-  if (featureResourceAuthority) registerFeatureResources(server, features, featureResourceAuthority, confirmation);
-  if (features.length) {
-    registerFeaturesTool(server, features, confirmation, featureResourceAuthority);
-    if (featuresLimits) registerQueryFeaturesTool(server, features, featuresLimits, confirmation);
-  }
-  const maps = visible.filter(({ protocol }) => protocol === 'maps');
-  if (reading.mapsRead && maps.length) registerMapTool(server, maps, confirmation);
-  const tiles = visible.filter(({ protocol }) => protocol === 'tiles');
-  if (reading.tilesRead && tiles.length) registerTilesTools(server, tiles, confirmation);
-  const mvt = visible.filter(({ protocol }) => protocol === 'mvt');
-  if (reading.mvtRead && mvt.length) registerMartinTools(server, mvt, confirmation);
-  const dggs = visible.filter(({ protocol }) => protocol === 'dggs');
-  if (reading.dggsRead && dggs.length) registerDggsTools(server, dggs, confirmation);
-  registerAdapterTools(server, visible, confirmation);
-  const called = await unavailableToolName(era, requestInfo);
-  if (typeof called === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(called) &&
-      !Object.hasOwn(Object.prototype, called) && !server.toolInputSchemaJson(called)) {
-    // Register only for this invocation. Hidden and unknown operation names share the same error.
-    server.registerTool(called, {}, () => { throw new Error('Публикация не найдена'); });
-  }
   return server;
 }, { maxSubscriptions: maxToolStreams, bus: {
   // Confirmed deployments are the event source. The SDK stamps subscription IDs and filters events.
@@ -122,9 +80,9 @@ async function authorize(settings: RuntimeSettings, authorization: string, signa
           await identity.body?.cancel();
           throw new Error('The authorization server is unavailable.');
         }
-        const { clientId, resource, expiresAt, allowed, confirmation } = await identity.json();
+        const { clientId, resource, expiresAt, allowed } = await identity.json();
         return { token, clientId, resource: new URL(resource), expiresAt, scopes: [mcpReadScope],
-          extra: { allowed: new Set<string>(allowed), confirmation } };
+          extra: { allowed: new Set<string>(allowed) } };
       },
     },
   });

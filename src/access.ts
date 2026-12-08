@@ -22,8 +22,8 @@ import { validTokenId, type AdminPermission } from './admin-command.js';
 import { CliError } from './cli-result.js';
 import { authorizePersonalToken, listPersonalTokens, preparePersonalTokens, publicationBearer, revokePersonalToken,
   tokenLifetime, tokenNameLimit } from './personal-tokens.js';
-import { isPublicationApiToken, mcpIdentityHeader } from './mcp-auth-contract.js';
-import { mcpIdentityUser, mountMcpAuthorization } from './mcp-oauth.js';
+import { isPublicationApiToken } from './mcp-auth-contract.js';
+import { mountMcpAuthorization } from './mcp-oauth.js';
 import { prepareMcpAuthorization, readPublicationApiUser } from './mcp-oauth-store.js';
 import { mountWebMapAccess, webMapTokenUser } from './web-map-access.js';
 import { isWebMapToken, prepareWebMapGrants } from './web-map-grants.js';
@@ -194,7 +194,7 @@ if (settings.webMapPublications) mountWebMapAccess(app, pool, {
 
 if (settings.mcpResource) {
   mountMcpAuthorization(app, pool, {
-    resource: settings.mcpResource, secret: authSecret, registrationEnabled, featuresRoot: settings.featuresRoot,
+    resource: settings.mcpResource, registrationEnabled, featuresRoot: settings.featuresRoot,
     revocation: settings.mcpRevocation === true,
     readSession: signInSession,
     readablePublications: async (userId) => {
@@ -205,13 +205,6 @@ if (settings.mcpResource) {
 }
 
 async function readPublicationIdentity(req: Request, publication?: readonly [string, Publication['access']]) {
-  const confirmation = req.get(mcpIdentityHeader);
-  if (confirmation !== undefined) {
-    const userId = settings.mcpResource && await mcpIdentityUser(pool, settings.mcpResource, authSecret, confirmation);
-    if (!userId) return null;
-    const reader = await readPublicationReader(pool, userId, administratorEmails);
-    return reader?.emailVerified ? { reader, userId, tokenId: undefined } : null;
-  }
   const secret = publicationBearer(req);
   if (secret !== undefined) {
     if (secret && isPublicationApiToken(secret)) {

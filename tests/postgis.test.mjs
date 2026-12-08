@@ -228,27 +228,6 @@ test('dynamic PostGIS publications through the gateway', async (t) => {
     }
     await request(items, 404, { method: 'POST', headers: { 'Content-Type': 'application/geo+json' }, body: '{}' });
     assert.equal((await request(items + '&filter-lang=cql2-text&filter=invalid', 400)).code, 'InvalidParameterValue');
-    let reference;
-    for (const mcp of [await connectMcp(gateway), connectModernMcp(gateway)]) {
-      const query = (args) => mcp('tools/call', { name: 'query_features', arguments: args });
-      const input = { publication_id: 'observations', bbox: [37, 55, 39, 57] };
-      const first = await query({ ...input, limit: 1, cql2_json: JSON.parse(pageFilter.body) });
-      assert.equal(first?.isError, undefined, first?.content[0]?.text);
-      const json = first.structuredContent;
-      assert.deepEqual(ids(json), ['early']);
-      const continued = (await query({ cursor: json.next_cursor })).structuredContent;
-      assert.deepEqual(ids(continued), ['late']);
-      assert.equal(continued.next_cursor, undefined);
-      const text = (await query({ ...input, cql2_text: "label = 'Same'" })).structuredContent;
-      assert.deepEqual(ids(text), ['early', 'late']);
-      const time = (await query({ ...input, datetime: '../2026-11-02T12:00:00Z' })).structuredContent;
-      assert.deepEqual(ids(time), ['early', 'middle']);
-      const failure = await query({ ...input, cql2_text: 'invalid' });
-      assert.equal(failure.isError, true);
-      assert.match(failure.content[0].text, /HTTP 400: InvalidParameterValue/);
-      if (reference) assert.deepEqual([json, continued, text, time], reference);
-      else reference = [json, continued, text, time];
-    }
     const queryables = await request(collection + '/queryables?f=json');
     assert.equal(queryables.properties.label.type, 'string');
     const api = await request('/pygeoapi/features/openapi?f=json');
@@ -275,7 +254,7 @@ test('dynamic PostGIS publications through the gateway', async (t) => {
     const api = await request('/pygeoapi/features/openapi?f=json', 200, registeredReader);
     assert.deepEqual(api.paths['/collections/registered/items'].post.security, [{ session: [] }, { bearer: [] }]);
   });
-  await t.test('the same protected MCP Feature resource and direct link reflect a committed PostGIS update', async () => {
+  await t.test('the same protected Feature URL reflects a committed PostGIS update', async () => {
     const flow = await startMcpAuthorization(`${gateway}/mcp`, 'http://127.0.0.1:8765/callback');
     const consent = new URL(flow.authorizationUrl);
     consent.searchParams.set('decision', 'allow');
@@ -287,18 +266,18 @@ test('dynamic PostGIS publications through the gateway', async (t) => {
     const { access_token } = await flow.exchange(authorization.headers.get('Location'));
     const headers = { Authorization: `Bearer ${access_token}` };
     const clients = [await connectMcp(gateway, headers), connectModernMcp(gateway, headers)];
-    const feature = await clients[0]('tools/call', { name: 'get_feature',
-      arguments: { publication_id: 'registered', feature_id: 'middle' } });
-    const { uri } = feature.content.find(({ type }) => type === 'resource_link');
-    const { gateway_url: direct } = JSON.parse(feature.content.filter(({ type }) => type === 'text').at(-1).text);
-    assert.equal(direct, `${gateway}/pygeoapi/features/collections/registered/items/middle?f=json`);
+    const collectionPath = '/pygeoapi/features/collections/registered';
+    for (const client of clients) {
+      const { structuredContent: publication } = await client('tools/call', {
+        name: 'describe_publication', arguments: { publication_id: 'registered' },
+      });
+      assert.equal(publication.url, gateway + collectionPath);
+      assert.equal(publication.openapi_url, gateway + '/pygeoapi/features/openapi?f=json');
+    }
+    const direct = collectionPath + '/items/middle?f=json';
     const readLabel = async (expected) => {
-      const response = await request(direct.slice(gateway.length), 200, registeredReader);
+      const response = await request(direct, 200, registeredReader);
       assert.equal(response.properties.label, expected);
-      for (const mcp of clients) {
-        const { contents } = await mcp('resources/read', { uri });
-        assert.equal(JSON.parse(contents[0].text).properties.label, expected);
-      }
     };
     await readLabel('Other');
     try {

@@ -1,4 +1,3 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
 import express, { type Express, type Request, type Response } from 'express';
 import type { Pool } from 'pg';
 import { accountPagePolicy, loginForm, page } from './account-pages.js';
@@ -12,23 +11,6 @@ import { escapeHtml } from './platform-landing.js';
 
 const field = (value: unknown) => typeof value === 'string' ? value : '';
 
-function createIdentity(secret: string, id: string) {
-  const payload = `${id}.${Date.now() + 30_000}`;
-  return `${payload}.${identitySignature(secret, payload).toString('base64url')}`;
-}
-
-function identitySignature(secret: string, payload: string) {
-  return createHmac('sha256', secret).update(`gis/mcp-read/v1/${payload}`).digest();
-}
-
-function verifyIdentity(secret: string, identity: string) {
-  const match = /^([a-f0-9-]{36})\.([0-9]{13})\.([A-Za-z0-9_-]{43})$/.exec(identity);
-  if (!match || Number(match[2]) <= Date.now()) return null;
-  const [, id, expiry, signature] = match;
-  const expected = identitySignature(secret, `${id}.${expiry}`);
-  return timingSafeEqual(expected, Buffer.from(signature!, 'base64url')) ? id! : null;
-}
-
 function authorizationRedirect(redirectUri: string, origin: string, state: string, result: Record<string, string>) {
   const redirect = new URL(redirectUri);
   for (const [name, value] of Object.entries({ ...result, iss: origin, ...(state && { state }) })) {
@@ -39,7 +21,6 @@ function authorizationRedirect(redirectUri: string, origin: string, state: strin
 
 interface AuthorizationSettings {
   resource: string;
-  secret: string;
   registrationEnabled: boolean;
   revocation: boolean;
   featuresRoot?: string;
@@ -48,7 +29,7 @@ interface AuthorizationSettings {
 }
 
 export function mountMcpAuthorization(app: Express, pool: Pool, settings: AuthorizationSettings) {
-  const { resource, secret } = settings;
+  const { resource } = settings;
   const { origin } = new URL(resource);
   const publicationResource = origin + publicationApiPath;
   const clients = createMcpClientMetadata();
@@ -198,15 +179,9 @@ including publications you gain access to later. You can also allow it to read t
 
   app.get(mcpIdentityPath, async (req, res) => {
     const token = mcpBearerToken(req.get('Authorization'));
-    const identity = token && await readMcpToken(pool, resource, 'hash', mcpSecretHash(token));
+    const identity = token && await readMcpToken(pool, resource, mcpSecretHash(token));
     if (!identity) return res.sendStatus(401);
     const allowed = await settings.readablePublications(identity.userId);
-    res.json({ clientId: identity.clientId, resource: identity.resource, expiresAt: identity.expiresAt,
-      confirmation: createIdentity(secret, identity.id), allowed });
+    res.json({ clientId: identity.clientId, resource: identity.resource, expiresAt: identity.expiresAt, allowed });
   });
-}
-
-export async function mcpIdentityUser(pool: Pool, resource: string, secret: string, confirmation: string) {
-  const id = verifyIdentity(secret, confirmation);
-  return id ? (await readMcpToken(pool, resource, 'id', id))?.userId : undefined;
 }

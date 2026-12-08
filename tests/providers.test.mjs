@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { parse, stringify } from 'yaml';
-import { connectMcp, connectModernMcp, mcpInitialize, mcpVersion, modernMcpVersion, responseMessage } from './mcp-client.mjs';
+import { connectMcp, connectModernMcp, mcpInitialize, mcpRequest, mcpVersion, modernMcpRequest, modernMcpVersion, responseMessage } from './mcp-client.mjs';
 import { startMcpAuthorization } from '../dist/mcp-oauth-client.js';
 
 const run = promisify(execFile);
@@ -112,7 +112,7 @@ async function watchToolChanges(t, modern) {
   };
 }
 
-test('an applied provider adapter adds the same read operation to both MCP versions', async (t) => {
+test('archived adapter declarations keep HTTP routes outside the MCP tool registry', async (t) => {
   const original = await readFile(file, 'utf8');
   const before = (await cli('status')).data.currentVersion;
   t.after(async () => {
@@ -145,10 +145,14 @@ test('an applied provider adapter adds the same read operation to both MCP versi
   const initialized = JSON.parse(await responseMessage(await mcpInitialize(gateway))).result;
   assert.equal(initialized.capabilities.tools.listChanged, true);
   assert.equal((await clients[1]('server/discover')).capabilities.tools.listChanged, true);
-  for (const mcp of clients) assert.ok(!(await mcp('tools/list')).tools.some((tool) => tool.name === name));
+  const tools = async (mcp) => (await mcp('tools/list')).tools.map(({ name }) => name).sort();
+  const activeTools = ['describe_publication', 'get_web_map_template', 'list_publications', 'request_login'];
+  for (const mcp of clients) assert.deepEqual(await tools(mcp), activeTools);
   const [legacy, modern] = await Promise.all([watchToolChanges(t, false), watchToolChanges(t, true)]);
   const acknowledged = await modern('notifications/subscriptions/acknowledged');
   assert.equal(acknowledged.params.notifications.toolsListChanged, true);
+  const change = Promise.race([legacy('notifications/tools/list_changed'), modern('notifications/tools/list_changed')]);
+  change.catch(() => {});
   const registry = await createRegistry(t);
   const custom = await pushImage(registry, 'adapter', 'mcp-operation', false, 'provider-operation-fixture.py');
   config.providers.preview = { type: 'pygeoapi', image: custom.pinned, environment: { GIS_TEST_ADAPTER_LABEL: 'preview-instance' },
@@ -169,36 +173,20 @@ test('an applied provider adapter adds the same read operation to both MCP versi
   config.providers.hidden.mcp_adapter.operations.push({ ...config.providers.hidden.mcp_adapter.operations[0], name: privateOperation });
   config.publications['private-preview'] = { ...config.publications.preview, provider: 'hidden', access: 'private' };
   await applyConfig(config);
-  const nextChange = () => {
-    const events = Promise.all([legacy('notifications/tools/list_changed'), modern('notifications/tools/list_changed')]);
-    // Catch failures while the asynchronous apply is still in progress.
-    events.catch(() => {});
-    return events;
-  };
-  await nextChange();
-  const tools = (mcp) => mcp('tools/list').then(({ tools }) => tools.filter((tool) => tool.name === name));
-  const read = (mcp, publication_id, limit = 1, format = 'json') => mcp('tools/call', { name, arguments: { publication_id, limit } }, format);
-  const readHidden = (mcp, name = privateOperation) => mcp('tools/call', { name, arguments: { publication_id: 'private-preview', limit: 1 } });
+  const previewPath = '/preview/features/collections/preview/mcp-reads/summary';
+  const privatePath = '/hidden/features/collections/private-preview/mcp-reads/summary';
+  assert.deepEqual(await (await get(previewPath + '?limit=2')).json(),
+    { collection: 'preview', sample_size: 2, adapter: 'preview-instance' });
+  assert.equal((await request(privatePath)).status, 401);
+  assert.equal((await request(previewPath, { method: 'POST' })).status, 404);
   for (const mcp of clients) {
-    const list = await tools(mcp);
-    assert.equal(list.length, 1);
-    const [tool] = list;
-    assert.ok(tool.inputSchema.required.includes('publication_id'));
-    assert.equal(tool.inputSchema.properties.limit.maximum, 4);
-    assert.deepEqual(tool.outputSchema.required, ['collection', 'sample_size', 'adapter']);
-    assert.deepEqual((await read(mcp, 'preview', 2)).structuredContent,
-      { collection: 'preview', sample_size: 2, adapter: 'preview-instance' });
-    assert.match((await read(mcp, 'private-preview')).content[0].text, /Публикация не найдена/);
-    assert.ok(!(await mcp('tools/list')).tools.some(({ name }) => name === privateOperation));
-    const hidden = await readHidden(mcp);
-    assert.equal(hidden.isError, true);
-    assert.match(hidden.content[0].text, /Публикация не найдена/);
-    assert.deepEqual(hidden, await readHidden(mcp, 'nonexistent_adapter_tool'));
-    const catalog = await mcp('tools/call', { name: 'list_publications', arguments: { operation: name } });
+    assert.deepEqual(await tools(mcp), activeTools);
+    const catalog = await mcp('tools/call', { name: 'list_publications', arguments: { provider: 'preview' } });
     assert.deepEqual(catalog.structuredContent.publications.map(({ id }) => id), ['preview']);
   }
   await register(email, password);
   const cookie = await signIn(email, password);
+  assert.equal((await request(privatePath, { headers: { Cookie: cookie } })).status, 200);
   const flow = await startMcpAuthorization(`${gateway}/mcp`, 'http://127.0.0.1:8765/callback');
   const authorize = new URL(flow.authorizationUrl);
   authorize.searchParams.set('decision', 'allow');
@@ -206,27 +194,31 @@ test('an applied provider adapter adds the same read operation to both MCP versi
     headers: { Cookie: cookie, Origin: gateway }, redirect: 'manual' });
   assert.equal(response.status, 303);
   const token = (await flow.exchange(response.headers.get('Location'))).access_token;
-  const bearer = { Authorization: `Bearer ${token}` };
-  const authorized = [await connectMcp(gateway, bearer), connectModernMcp(gateway, bearer)];
-  for (const mcp of authorized) {
-    assert.equal((await read(mcp, 'private-preview')).structuredContent.collection, 'private-preview');
-    assert.ok((await mcp('tools/list')).tools.some(({ name }) => name === privateOperation));
-    assert.equal((await readHidden(mcp)).structuredContent.collection, 'private-preview');
+  const headers = { Authorization: `Bearer ${token}` };
+  const authorized = [await connectMcp(gateway, headers), connectModernMcp(gateway, headers)];
+  for (const mcp of authorized) assert.deepEqual(await tools(mcp), activeTools);
+  for (const name of ['preview_collection', privateOperation]) {
+    const params = { name, arguments: { publication_id: 'private-preview', limit: 1 } };
+    const calls = await Promise.all([
+      mcpRequest(gateway, 'tools/call', { id: 2, version: mcpVersion, headers, params }),
+      modernMcpRequest(gateway, 'tools/call', { headers, params }),
+    ]);
+    for (const call of calls) {
+      const result = JSON.parse(await responseMessage(call));
+      assert.ok(result.error || result.result?.isError);
+    }
   }
-  assert.equal((await fetch(gateway + '/preview/features/collections/preview/mcp-reads/summary', { method: 'POST' })).status, 404);
+  assert.equal(await Promise.race([change.then(() => 'event'), setTimeout(800, 'unchanged')]), 'unchanged');
 
-  const change = nextChange();
   config.providers.other = structuredClone(config.providers.preview);
   delete config.providers.other.api.protocols;
   Object.assign(config.providers.other.api, { protocol: 'features', public_root: '/etc/caddy/gis' });
   config.providers.other.environment.GIS_TEST_ADAPTER_LABEL = 'other-instance';
   config.publications.other = { ...config.publications.preview, provider: 'other' };
   const stable = await applyConfig(config);
-  for (const mcp of clients) {
-    assert.equal((await tools(mcp)).length, 1);
-    assert.deepEqual((await read(mcp, 'other')).structuredContent,
-      { collection: 'other', sample_size: 1, adapter: 'other-instance' });
-  }
+  assert.deepEqual(await (await get('/etc/caddy/gis/collections/other/mcp-reads/summary?limit=1')).json(),
+    { collection: 'other', sample_size: 1, adapter: 'other-instance' });
+  for (const mcp of clients) assert.deepEqual(await tools(mcp), activeTools);
 
   const conflict = structuredClone(config);
   conflict.providers.other.mcp_adapter.id = 'other-adapter';
@@ -259,38 +251,35 @@ test('an applied provider adapter adds the same read operation to both MCP versi
   assert.equal((await cli('status')).data.currentVersion, stable.planId);
   assert.equal(await Promise.race([change.then(() => 'event'), setTimeout(800, 'unchanged')]), 'unchanged');
   const schema = await applyConfig(config);
-  await change;
-  for (const mcp of clients) {
-    assert.equal((await tools(mcp))[0].inputSchema.properties.limit.maximum, 2);
-    assert.equal((await read(mcp, 'preview', 3)).isError, true);
-  }
-  for (const mcp of authorized) {
-    assert.match((await read(mcp, 'private-preview')).content[0].text, /Публикация не найдена/);
-    assert.match((await readHidden(mcp)).content[0].text, /Публикация не найдена/);
-  }
+  assert.equal((await request(privatePath, { headers: { Cookie: cookie } })).status, 403);
+  for (const mcp of [...clients, ...authorized]) assert.deepEqual(await tools(mcp), activeTools);
 
   delete config.providers.preview.mcp_adapter;
   delete config.providers.other.mcp_adapter;
   delete config.providers.hidden.mcp_adapter;
   await applyConfig(config);
-  await nextChange();
-  await get('/preview/features/collections/preview/mcp-reads/summary', 404);
-  for (const mcp of clients) {
-    assert.equal((await tools(mcp)).length, 0);
-    const stale = JSON.parse(await read(mcp, 'preview', 1, 'text'));
-    assert.ok(stale.error || stale.result?.isError);
-  }
-  for (const target of [schema.planId, baseline.planId]) {
+  await get(previewPath, 404);
+  for (const mcp of clients) assert.deepEqual(await tools(mcp), activeTools);
+  for (const [target, expected] of [[schema.planId, 200], [baseline.planId, 404]]) {
     const rollback = await cli('config', 'plan', '--rollback-to', target);
     assert.equal(rollback.code, 'OK', rollback.data.message);
     const applied = await cli('config', 'apply', rollback.data.planId);
     assert.equal(applied.code, 'OK', applied.data.message);
-    await nextChange();
-    for (const mcp of clients) {
-      const list = await tools(mcp);
-      assert.equal(list.length, target === baseline.planId ? 0 : 1);
-      if (list.length) assert.equal(list[0].inputSchema.properties.limit.maximum, 2);
-    }
+    await get(previewPath + '?limit=1', expected);
+    for (const mcp of clients) assert.deepEqual(await tools(mcp), activeTools);
+  }
+  assert.equal(await Promise.race([change.then(() => 'event'), setTimeout(800, 'unchanged')]), 'unchanged');
+
+  const [legacyRegistry, modernRegistry] = await Promise.all([watchToolChanges(t, false), watchToolChanges(t, true)]);
+  await modernRegistry('notifications/subscriptions/acknowledged');
+  const changed = Promise.all([legacyRegistry, modernRegistry].map((watch) => watch('notifications/tools/list_changed')));
+  changed.catch(() => {});
+  const restricted = { ...parse(original), auth: config.auth };
+  for (const publication of Object.values(restricted.publications)) publication.access = 'registered';
+  await applyConfig(restricted);
+  await changed;
+  for (const mcp of clients) {
+    assert.deepEqual(await tools(mcp), activeTools.filter((name) => name !== 'get_web_map_template'));
   }
 });
 

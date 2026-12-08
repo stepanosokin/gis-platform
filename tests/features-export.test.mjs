@@ -15,7 +15,6 @@ const results = process.env.GIS_TEST_RESULTS;
 const project = process.env.COMPOSE_PROJECT_NAME;
 const database = `${project}-export-postgis`;
 const total = 100_000;
-const maxPageBytes = 32 * 1024 * 1024;
 const collections = ['points', 'polygons'];
 const pageSizes = [1000, 10_000];
 const runAsync = promisify(execFile);
@@ -142,33 +141,46 @@ async function measureMemory(action) {
   return { ...report, memory: { samples, peak_total_bytes, peak_bytes_by_service } };
 }
 
-async function exportMcp(version, collection, limit) {
+async function exportHttp(version, collection, limit) {
   const client = await (version === mcpVersion ? connectMcp : connectModernMcp)(gateway, undefined, 40_000);
-  const expected = new Set(Array.from({ length: total }, (_, i) => `${collection}-${String(i + 1).padStart(6, '0')}`));
+  const description = await client('tools/call', {
+    name: 'describe_publication', arguments: { publication_id: collection },
+  });
+  assert.equal(description.isError, undefined, 'describe_publication failed');
+  const endpoint = new URL(description.structuredContent.url + '/items');
+  assert.equal(endpoint.origin, gateway);
+  const expected = new Set(Array.from({ length: total }, (_, i) =>
+    collection + '-' + String(i + 1).padStart(6, '0')));
   const started = performance.now();
   const pages = [];
-  let arguments_ = { publication_id: collection, limit };
+  let url = new URL(endpoint);
+  url.search = new URLSearchParams({ f: 'json', limit });
+  const visited = new Set();
   const geometry = collection === 'points' ? 'Point' : 'Polygon';
   for (;;) {
-    const result = await client('tools/call', { name: 'query_features', arguments: arguments_ });
+    assert.equal(url.origin, endpoint.origin);
+    assert.equal(url.pathname, endpoint.pathname);
+    assert.ok(!visited.has(url.href), 'The HTTP next link must advance the export');
+    visited.add(url.href);
+    const response = await fetch(url, { signal: AbortSignal.timeout(40_000) });
+    assert.equal(response.status, 200);
+    const payload = await response.text();
     const received_ms = performance.now() - started;
-    assert.equal(result?.isError, undefined, 'query_features failed');
-    const page = result.structuredContent;
+    const page = JSON.parse(payload);
     assert.equal(page.type, 'FeatureCollection');
-    assert.equal(page.incomplete, undefined, 'The fixture must support complete exports');
-    const utf8_bytes = Buffer.byteLength(JSON.stringify(page));
-    assert.ok(page.features.length <= limit && utf8_bytes <= maxPageBytes, 'An MCP page exceeded its limit');
+    assert.ok(page.features.length <= limit, 'An HTTP page exceeded the requested item limit');
     for (const feature of page.features) {
-      assert.ok(expected.delete(feature.id), 'MCP exported an unexpected or duplicate ID');
+      assert.ok(expected.delete(feature.id), 'HTTP exported an unexpected or duplicate ID');
       assert.equal(feature.geometry?.type, geometry);
     }
-    pages.push({ objects: page.features.length, utf8_bytes, received_ms });
-    if (!page.next_cursor) break;
-    assert.ok(page.features.length > 0 && expected.size > 0, 'The cursor must advance the export');
-    arguments_ = { cursor: page.next_cursor };
+    pages.push({ objects: page.features.length, utf8_bytes: Buffer.byteLength(payload), received_ms });
+    const next = page.links?.find(({ rel }) => rel === 'next');
+    if (!next) break;
+    assert.ok(page.features.length > 0, 'An HTTP page with a next link must contain features');
+    url = new URL(next.href, url);
   }
-  assert.equal(expected.size, 0, 'MCP export missed IDs');
-  return { client: 'MCP', protocol_version: version, objects: total, pages,
+  assert.equal(expected.size, 0, 'HTTP export missed IDs');
+  return { client: 'HTTP via MCP', protocol_version: version, objects: total, pages,
     first_page_ms: pages[0].received_ms, total_ms: performance.now() - started };
 }
 
@@ -194,15 +206,15 @@ async function exportQgis(collection, limit) {
   return report;
 }
 
-test('export all point and polygon IDs through both MCP versions and QGIS', async (t) => {
+test('export all point and polygon IDs through HTTP after MCP discovery and through QGIS', async (t) => {
   await provision(t);
   const runs = [];
   for (const collection of collections) {
     for (const requested_page_size of pageSizes) {
       for (const [client, read] of [
         ['QGIS', exportQgis],
-        [mcpVersion, exportMcp.bind(null, mcpVersion)],
-        [modernMcpVersion, exportMcp.bind(null, modernMcpVersion)],
+        [mcpVersion, exportHttp.bind(null, mcpVersion)],
+        [modernMcpVersion, exportHttp.bind(null, modernMcpVersion)],
       ]) {
         await t.test(`${collection} via ${client} with pages of ${requested_page_size}`, async () => {
           const report = await measureMemory(() => read(collection, requested_page_size));

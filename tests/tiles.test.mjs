@@ -162,7 +162,16 @@ test('OGC Tiles describes a WebMercatorQuad tileset and links to the vector tile
   assert.equal(description.dataType, 'vector');
   assert.equal(description.crs, 'http://www.opengis.net/def/crs/EPSG/0/3857');
   const definition = description.links.find(({ rel }) => rel === relation + 'tiling-scheme');
-  assert.equal((await (await request(definition.href)).json()).id, matrixSet);
+  const matrix = await (await request(definition.href)).json();
+  assert.equal(matrix.id, matrixSet);
+  for (const [level, size] of [[0, 1], [24, 16_777_216]]) {
+    const tileMatrix = matrix.tileMatrices.find(({ id }) => id === String(level));
+    assert.ok(tileMatrix);
+    assert.equal(tileMatrix.matrixWidth, size);
+    assert.equal(tileMatrix.matrixHeight, size);
+    assert.equal(tileMatrix.tileWidth, 256);
+    assert.equal(tileMatrix.tileHeight, 256);
+  }
   const tileLink = description.links.find(({ rel, type }) => rel === 'item' && type === vectorMediaType);
   assert.equal(tileLink.templated, true);
   assert.ok(tileLink.href.startsWith(gateway + tileset + '/'));
@@ -185,33 +194,12 @@ test('OGC Tiles describes a WebMercatorQuad tileset and links to the vector tile
   assert.deepEqual(tileJson.tiles, [gateway + tileset + '/{z}/{y}/{x}?f=mvt']);
   assert.deepEqual(tileJson.vector_layers, [{ id: 'observations', fields: { id: '' } }]);
   const clients = [await connectMcp(gateway), connectModernMcp(gateway)];
-  const call = (client, name, args = {}) => client('tools/call', {
-    name, arguments: { publication_id: 'observations', ...args },
-  });
-  const matrixArgs = { tile_matrix_set_id: matrixSet };
-  const tileArgs = { ...matrixArgs, tile_matrix: '2', tile_row: 1, tile_col: 2 };
   for (const client of clients) {
-    const publication = (await call(client, 'describe_publication')).structuredContent;
-    assert.deepEqual(publication.protocol_metadata.tile_matrix_sets, [matrixSet]);
-    assert.deepEqual(publication.tools, ['describe_tileset', 'get_tile']);
-    const described = (await call(client, 'describe_tileset', matrixArgs)).structuredContent;
-    assert.equal(described.crs, description.crs);
-    assert.equal(described.definition_url, definition.href);
-    assert.equal(described.tile_template, tileLink.href);
-    assert.deepEqual(described.formats, [vectorMediaType]);
-    assert.deepEqual(described.tilejson, tileJson);
-    assert.deepEqual(described.matrices[0], { id: '0', width: 1, height: 1, tile_width: 256, tile_height: 256 });
-    assert.deepEqual(described.matrices.at(-1), { id: '24', width: 16777216, height: 16777216, tile_width: 256, tile_height: 256 });
-    assert.equal(described.matrices.length, 25);
-    const found = (await call(client, 'get_tile', tileArgs)).structuredContent;
-    assert.deepEqual(found, { url: tileUrl, media_type: vectorMediaType, empty: false });
-    const empty = (await call(client, 'get_tile', { ...tileArgs, tile_row: 0, tile_col: 0 })).structuredContent;
-    assert.deepEqual(empty, { url: gateway + tileset + '/2/0/0?f=mvt', media_type: vectorMediaType, empty: true });
-    for (const value of [{ tile_matrix_set_id: 'WorldCRS84Quad' }, { tile_matrix: '25' }, { tile_row: 4 }, { tile_col: -1 }]) {
-      const failure = await call(client, 'get_tile', { ...tileArgs, ...value });
-      assert.equal(failure.isError, true);
-      assert.ok(failure.content[0].text.includes(Object.keys(value)[0]));
-    }
+    const { structuredContent: publication } = await client('tools/call', {
+      name: 'describe_publication', arguments: { publication_id: 'observations' },
+    });
+    assert.equal(publication.url, gateway + collection);
+    assert.equal(publication.openapi_url, gateway + '/tiles/openapi?f=json');
   }
   await request(tileset + '/2/0/0?f=mvt', 204);
   await request(tileset + '/2/4/2?f=mvt', 404);
@@ -237,11 +225,6 @@ test('OGC Tiles describes a WebMercatorQuad tileset and links to the vector tile
   await request('/mvt/observations/2/2/1', 404);
   stopDatabase();
   await request(tileUrl, 503);
-  for (const client of clients) {
-    const failure = await call(client, 'get_tile', tileArgs);
-    assert.equal(failure.isError, true);
-    assert.match(failure.content[0].text, /503|ServiceUnavailable/);
-  }
   await request(tileJsonLink.href);
   await request('/tiles/openapi?f=json');
 });
@@ -354,13 +337,13 @@ test('Tiles catalogs, OpenAPI, descriptions and data follow current access grant
   const { access_token } = await oauth.exchange(approved.headers.get('location'));
   const authorization = { Authorization: `Bearer ${access_token}` };
   const clients = [await connectMcp(gateway, authorization), connectModernMcp(gateway, authorization)];
-  const tile = (client, publication_id) => client('tools/call', { name: 'get_tile',
-    arguments: { publication_id, tile_matrix_set_id: matrixSet, tile_matrix: '2', tile_row: 1, tile_col: 2 } });
+  const describe = (client, publication_id) => client('tools/call', {
+    name: 'describe_publication', arguments: { publication_id },
+  });
   for (const client of clients) {
-    const description = await client('tools/call', { name: 'describe_tileset',
-      arguments: { publication_id: privateId, tile_matrix_set_id: matrixSet } });
-    assert.equal(description.structuredContent.tilejson.vector_layers[0].id, privateId);
-    assert.equal((await tile(client, privateId)).structuredContent.url, gateway + pathsFor(privateId).at(-1));
+    const { structuredContent: publication } = await describe(client, privateId);
+    assert.equal(publication.url, gateway + '/tiles/collections/' + privateId);
+    assert.equal(publication.openapi_url, gateway + '/tiles/openapi?f=json');
   }
   const crossOrigin = await request(pathsFor(privateId).at(-1), 200, { ...bearer, Origin: origin });
   assert.equal(crossOrigin.headers.get('access-control-allow-origin'), origin);
@@ -474,10 +457,10 @@ test('Tiles catalogs, OpenAPI, descriptions and data follow current access grant
   await expectAccess(privateId, 403, bearer);
   await expectAccess(registeredId, 200, bearer);
   for (const client of clients) {
-    const denied = await tile(client, privateId);
+    const denied = await describe(client, privateId);
     assert.equal(denied.isError, true);
-    assert.deepEqual(denied.content, (await tile(client, 'unknown')).content);
-    assert.equal((await tile(client, registeredId)).structuredContent.empty, false);
+    assert.deepEqual(denied.content, (await describe(client, 'unknown')).content);
+    assert.equal((await describe(client, registeredId)).structuredContent.id, registeredId);
   }
 });
 

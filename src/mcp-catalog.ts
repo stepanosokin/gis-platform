@@ -1,7 +1,6 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
-import { publicationTools, type McpConfiguration } from './mcp-config.js';
-import { describeDggs } from './mcp-dggs.js';
+import type { McpConfiguration } from './mcp-config.js';
 
 function accountChoices(registrationEnabled: boolean) {
   return registrationEnabled ? 'зарегистрироваться, войти или продолжить анонимно' : 'войти или продолжить анонимно';
@@ -25,15 +24,10 @@ export function catalogInstructions(registrationEnabled: boolean) {
     anonymousCatalogGuidance(registrationEnabled);
 }
 
-function toolsFor(publication: McpConfiguration['publications'][number], reading: Parameters<typeof publicationTools>[1]) {
-  return [...publicationTools(publication.protocol, reading), ...(publication.operations ?? []).map(({ name }) => name)];
-}
-
 const filters = z.strictObject({
   query: z.string().describe('Подстрока в названии, без учёта регистра').optional(),
   protocol: z.enum(['features', 'maps', 'mvt', 'tiles', 'dggs']).optional(),
   provider: z.string().describe('ID экземпляра сервис-провайдера').optional(),
-  operation: z.string().describe('Имя применимого инструмента MCP').optional(),
   limit: z.number().int().min(1).max(100).describe('Размер страницы, по умолчанию 20').optional(),
 });
 
@@ -66,8 +60,8 @@ function readCursor(cursor: string) {
 }
 
 export function registerCatalogTools(server: McpServer, publications: McpConfiguration['publications'],
-  reading: Parameters<typeof publicationTools>[1], { confirmation, signInGuidance, catalogLoginGuidance, registrationUrl }: {
-    confirmation?: string; signInGuidance?: string; catalogLoginGuidance?: string; registrationUrl?: string;
+  { signInGuidance, catalogLoginGuidance, registrationUrl }: {
+    signInGuidance?: string; catalogLoginGuidance?: string; registrationUrl?: string;
   }) {
   const registrationGuidance = registrationUrl
     ? `После выбора «Зарегистрироваться» предложи открыть ${registrationUrl} в браузере, создать учётную запись ` +
@@ -86,7 +80,7 @@ export function registerCatalogTools(server: McpServer, publications: McpConfigu
       'После выбора пользователя используй указания из sign_in_hint.'].filter(Boolean).join('\n\n')
     : undefined;
   server.registerTool('list_publications', {
-    description: 'Найти доступные публикации по названию, протоколу, экземпляру или инструменту MCP. ' +
+    description: 'Найти доступные публикации по названию, протоколу или экземпляру. ' +
       'Если результат содержит sign_in_hint, при первом анонимном просмотре в диалоге покажи приглашение ' +
       'вместе со списком, в том числе пустым. После выбора анонимного режима предлагай вход только по явной просьбе.',
     annotations: { readOnlyHint: true },
@@ -99,7 +93,7 @@ export function registerCatalogTools(server: McpServer, publications: McpConfigu
       throw new Error('Передавайте курсор без фильтров и размера страницы');
     }
     const state = cursor ? readCursor(cursor) : { after: '', filters: requestedFilters };
-    const { query, protocol, provider, operation, limit = 20 } = state.filters;
+    const { query, protocol, provider, limit = 20 } = state.filters;
     const title = query?.toLowerCase();
     const page: ReturnType<typeof catalogEntry>[] = [];
     const protocolRoots = new Map<string, string | null>();
@@ -108,8 +102,7 @@ export function registerCatalogTools(server: McpServer, publications: McpConfigu
       if (publication.id <= state.after ||
           (title !== undefined && !publication.title.toLowerCase().includes(title)) ||
           (protocol !== undefined && publication.protocol !== protocol) ||
-          (provider !== undefined && publication.provider !== provider) ||
-          (operation !== undefined && !toolsFor(publication, reading).includes(operation))) continue;
+          (provider !== undefined && publication.provider !== provider)) continue;
       if (page.length === limit) {
         nextCursor = Buffer.from(JSON.stringify({ after: page[limit - 1]!.id, filters: state.filters }))
           .toString('base64url');
@@ -127,18 +120,15 @@ export function registerCatalogTools(server: McpServer, publications: McpConfigu
     }, invitation);
   });
   server.registerTool('describe_publication', {
-    description: 'Получить описание, метаданные протокола и имена применимых инструментов MCP.',
+    description: 'Получить описание публикации, её адрес и ссылку на OpenAPI протокола.',
     annotations: { readOnlyHint: true },
     inputSchema: z.object({ publication_id: z.string().min(1) }),
-  }, async ({ publication_id }, { mcpReq: { signal } }) => {
+  }, ({ publication_id }) => {
     const publication = publications.find(({ id }) => id === publication_id);
     if (!publication) throw new Error('Публикация не найдена');
     const entry = catalogEntry(publication);
     return toolResult({
       ...entry, description: publication.description, openapi_url: openApiUrl(entry),
-      protocol_metadata: publication.protocol === 'dggs' && reading.dggsRead
-        ? await describeDggs(publication, signal, confirmation) : publication.protocol_metadata,
-      tools: toolsFor(publication, reading),
     });
   });
 }

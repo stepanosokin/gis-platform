@@ -327,13 +327,13 @@ interface TokenIdentity extends Grant {
   expiresAt: number;
 }
 
-export async function readMcpToken(pool: Pool, resource: string, column: 'id' | 'hash', value: string) {
+export async function readMcpToken(pool: Pool, resource: string, hash: string) {
   const { rows: [token] } = await pool.query<TokenIdentity>(`
     SELECT t.id, t.user_id AS "userId", t.client_id AS "clientId", t.resource,
       extract(epoch FROM t.expires_at)::double precision AS "expiresAt"
     FROM mcp_oauth_access AS t JOIN "user" AS u ON u.id = t.user_id
-    WHERE t.${column} = $1 AND t.resource = $2 AND t.expires_at > clock_timestamp()
+    WHERE t.hash = $1 AND t.resource = $2 AND t.expires_at > clock_timestamp()
       AND u.active AND u."emailVerified"
-  `, [value, resource]);
+  `, [hash, resource]);
   return token;
 }

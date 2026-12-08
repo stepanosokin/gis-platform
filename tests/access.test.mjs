@@ -361,11 +361,11 @@ test('the public HTTPS address is independent of the gateway port', async (t) =>
   forwarding = true;
   assert.equal(cliResult(['mcp', 'url']).data.url, `${publicOrigin}/mcp`);
   const mcp = await connectMcp(publicOrigin);
-  const feature = await mcp('tools/call', {
-    name: 'get_feature', arguments: { publication_id: 'places', feature_id: 'central' },
+  const publication = await mcp('tools/call', {
+    name: 'describe_publication', arguments: { publication_id: 'places' },
   });
-  assert.equal(feature.structuredContent.id, 'central');
   const collectionUrl = `${publicOrigin}/pygeoapi/features/collections/places`;
+  assert.equal(publication.structuredContent.url, collectionUrl);
   const metadata = await document(`${collectionUrl}?f=json`, undefined, { Connection: 'close' });
   const items = metadata.links.find(({ rel, type }) => rel === 'items' && type === 'application/geo+json');
   assert.equal(items?.href, `${collectionUrl}/items?f=json`);
