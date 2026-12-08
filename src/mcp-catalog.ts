@@ -1,5 +1,6 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
+import { protocolOpenApiUrl } from './config.js';
 import type { McpConfiguration } from './mcp-config.js';
 
 function accountChoices(registrationEnabled: boolean) {
@@ -40,9 +41,8 @@ function catalogEntry({ id, title, protocol, provider, url }: McpConfiguration['
 }
 
 function openApiUrl({ protocol, protocol_root }: ReturnType<typeof catalogEntry>) {
-  // The legacy, unprefixed Martin route exposes TileJSON and tiles without protocol metadata.
-  if (protocol === 'mvt' && new URL(protocol_root).pathname === '/mvt') return null;
-  return `${protocol_root}/openapi?f=json`;
+  const root = new URL(protocol_root);
+  return protocolOpenApiUrl(root, { protocol, nested: root.pathname !== '/mvt' });
 }
 
 function toolResult(result: Record<string, unknown>, invitation?: string) {

@@ -502,12 +502,14 @@ test('one pygeoapi serves nested Features, Maps and Tiles with separate catalogs
   const renderer = 'provider-martin';
   const combined = 'built-in-pygeoapi';
   const grids = 'provider-pydggsapi';
+  const sharedFeatures = 'provider-shared-features';
   legacy.sources.places = { type: 'geojson', path: 'places.geojson' };
   legacy.sources.terrain = { type: 'geotiff', path: 'map-control.tif', epsg: 4326 };
   legacy.sources.cells = { type: 'parquet', path: 'sparse-v1.parquet', id_field: 'h3_id', resolution: 7,
     properties: ['tally', 'metric'] };
   legacy.providers.features = { ...legacy.providers.tiles,
     api: { ...legacy.providers.tiles.api, protocol: 'features', public_root: '/features' } };
+  legacy.providers[sharedFeatures] = structuredClone(legacy.providers.features);
   legacy.providers.maps = { ...legacy.providers.tiles,
     api: { ...legacy.providers.tiles.api, protocol: 'maps', public_root: '/maps' } };
   legacy.providers[grids] = { type: 'pydggsapi', image: dggsImage,
@@ -548,6 +550,14 @@ test('one pygeoapi serves nested Features, Maps and Tiles with separate catalogs
   cli('access', 'grant', 'observations', '--email', email);
   cli('access', 'grant', 'direct', '--email', email);
   await request('/tiles/collections/observations?f=json', 200, bearer);
+  const legacyHome = await (await request('/', 200, { Cookie: cookie })).text();
+  const legacyFeatures = `<a href="${gateway}/features?f=html">features</a>`;
+  const legacyFeaturesOpenApi = `${legacyFeatures} <a href="${gateway}/features/openapi?f=json">OpenAPI</a>`;
+  assert.ok(legacyHome.includes(`${legacyFeatures}<ul><li>${legacyFeaturesOpenApi}</li></ul>`));
+  assert.ok(legacyHome.includes(`<li>${sharedFeatures}<ul><li>${legacyFeaturesOpenApi}</li></ul>`));
+  assert.ok(legacyHome.includes(`href="${gateway}/mvt/direct">Observations</a></li>`));
+  assert.ok(legacyHome.includes('<li>mvt</li>'));
+  assert.ok(!legacyHome.includes(`${gateway}/mvt/openapi`));
 
   const nested = structuredClone(legacy);
   const archive = 'provider-pygeoapi-archive';
@@ -561,6 +571,7 @@ test('one pygeoapi serves nested Features, Maps and Tiles with separate catalogs
   delete nested.providers.tiles;
   delete nested.providers.maps;
   delete nested.providers.martin;
+  delete nested.providers[sharedFeatures];
   Object.assign(nested.publications.places, { provider: combined });
   Object.assign(nested.publications.terrain, { provider: combined });
   Object.assign(nested.publications.observations, { provider: combined, tile_provider: renderer });
@@ -611,6 +622,15 @@ test('one pygeoapi serves nested Features, Maps and Tiles with separate catalogs
   });
   assert.equal(described.protocol_root, gateway + martinRoot);
   assert.equal(described.openapi_url, `${gateway}${martinRoot}/openapi?f=json`);
+  const home = await (await request('/', 200, { Cookie: cookie })).text();
+  for (const [protocol, root] of [['features', featuresRoot], ['maps', mapsRoot], ['tiles', tilesRoot],
+    ['mvt', martinRoot], ['dggs', dggsRoot]]) {
+    assert.ok(home.includes(`>${protocol}</a> <a href="${gateway}${root}/openapi?f=json">OpenAPI</a>`), root);
+  }
+  assert.ok(home.includes(`href="${described.url}">Observations</a> <a href="${described.openapi_url}">OpenAPI</a>`));
+  const providerPage = await (await request('/pygeoapi')).text();
+  for (const root of [featuresRoot, mapsRoot, tilesRoot]) assert.ok(providerPage.includes(`${root}?f=html`));
+  assert.doesNotMatch(providerPage, />OpenAPI<\/a>/);
   const martinSpec = await (await request(described.openapi_url, 200, bearer)).json();
   assert.ok(martinSpec.paths['/direct/{z}/{x}/{y}'].get);
   const paths = [

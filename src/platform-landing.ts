@@ -1,15 +1,22 @@
-import { builtInProviderId, builtInProviderRoot, configuredProviders, providerRouteOwner, providerRoutes, publicationEntries, publicationRoot, publicationUrl,
+import { builtInProviderId, builtInProviderRoot, configuredProviders, protocolOpenApiUrl, providerRouteOwner, providerRoutes, publicationEntries, publicationRoot, publicationUrl,
   type FeaturesConfig, type Publication } from './config.js';
 import { publicationAccess, type PublicationReader } from './publication-access.js';
 import { mcpUrl } from './mcp-config.js';
+
+interface ProtocolPage {
+  protocol: Publication['protocol'];
+  url?: string;
+  openApiUrl?: string | null;
+  secondary?: boolean;
+}
 
 export interface Landing {
   origin: string;
   accounts: boolean;
   registrationEnabled?: boolean;
   mcpUrl?: string | null;
-  providers: { id: string; url?: string; pages: { protocol: string; url: string }[] }[];
-  publications: { id: string; title: string; url: string; access: Publication['access'] }[];
+  providers: { id: string; url?: string; pages: ProtocolPage[] }[];
+  publications: { id: string; title: string; url: string; access: Publication['access']; openApiUrl?: string | null }[];
 }
 
 export function escapeHtml(value: string) {
@@ -24,24 +31,35 @@ export function landingFor(config: FeaturesConfig): Landing {
   const ids = Object.keys(configuredProviders(config));
   const providers: Landing['providers'] = ids.map((id) => ({ id, pages: [],
     ...(id === builtIn && builtInRoot && { url: new URL(builtInRoot, config.publicUrl).href }) }));
+  const openApiUrls = new Map<string, string | null>();
   for (const [root, route] of providerRoutes(config)) {
-    if (route.protocol === 'mvt') continue;
-    const firstPublication = route.protocol === 'tiles'
+    const { protocol } = route;
+    const openApiUrl = protocolOpenApiUrl(new URL(root, config.publicUrl), route);
+    openApiUrls.set(root, openApiUrl);
+    const firstPublication = protocol === 'tiles'
       ? entries.find(([, publication]) => publicationRoot(config, publication) === root)?.[1] : undefined;
-    const id = providerRouteOwner(route, firstPublication) ?? builtIn;
-    const provider = providers.find((entry) => entry.id === id);
-    const path = route.protocol === 'dggs' ? `${root}/docs` : `${root}?f=html`;
-    provider?.pages.push({ protocol: route.protocol, url: new URL(path, config.publicUrl).href });
+    const owner = providerRouteOwner(route, firstPublication) ?? builtIn;
+    let path: string | undefined = `${root}?f=html`;
+    if (protocol === 'dggs') path = `${root}/docs`;
+    if (protocol === 'mvt') path = openApiUrl ? root : undefined;
+    const url = path && new URL(path, config.publicUrl).href;
+    for (const provider of providers) {
+      if (provider.id === owner || route.ids.includes(provider.id)) {
+        provider.pages.push({ protocol, openApiUrl, url, secondary: provider.id !== owner });
+      }
+    }
   }
   return { origin: new URL(config.publicUrl).origin, accounts: Boolean(config.auth),
     registrationEnabled: config.auth?.registration_enabled, mcpUrl: mcpUrl(config), providers,
     publications: entries.map(([id, publication]) => ({ id, title: publication.title, access: publication.access,
-      url: publicationUrl(config, id, publication) })) };
+      url: publicationUrl(config, id, publication), openApiUrl: openApiUrls.get(publicationRoot(config, publication)) })) };
 }
 
 export const landingPolicy = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'";
 
 const link = (url: string, label: string) => `<a href="${escapeHtml(url)}">${escapeHtml(label)}</a>`;
+const label = (name: string, url?: string) => url ? link(url, name) : escapeHtml(name);
+const openApiLink = (url?: string | null) => url ? ` ${link(url, 'OpenAPI')}` : '';
 const list = (items: string[], empty: string) => items.length
   ? `<ul>${items.map((item) => `<li>${item}</li>`).join('')}</ul>` : `<p>${empty}</p>`;
 
@@ -50,13 +68,14 @@ export function landingPage(landing: Landing, reader: PublicationReader | null =
     link(new URL('/account/register', landing.origin).href, 'Регистрация')}
 ${link(new URL('/account/login', landing.origin).href, 'Вход')}</nav>` : '';
   const providers = list(landing.providers.map(({ id, url, pages }) => {
-    if (url) return link(url, id);
-    if (!pages.length) return escapeHtml(id);
-    if (pages.length === 1) return link(pages[0]!.url, id);
-    return `${escapeHtml(id)} · ${pages.map(({ url, protocol }) => link(url, protocol)).join(' · ')}`;
+    const [firstPage] = pages;
+    const singlePage = pages.length === 1 && firstPage && firstPage.protocol !== 'mvt' && !firstPage.secondary
+      ? firstPage.url : undefined;
+    const protocols = pages.map(({ protocol, url, openApiUrl }) => label(protocol, url) + openApiLink(openApiUrl));
+    return label(id, url ?? singlePage) + (protocols.length ? list(protocols, '') : '');
   }), 'Экземпляров пока нет.');
-  const publications = list(landing.publications.flatMap(({ id, title, url, access }) =>
-    publicationAccess(access, id, reader) === 200 ? [link(url, title)] : []), 'Доступных публикаций пока нет.');
+  const publications = list(landing.publications.flatMap(({ id, title, url, access, openApiUrl }) =>
+    publicationAccess(access, id, reader) === 200 ? [link(url, title) + openApiLink(openApiUrl)] : []), 'Доступных публикаций пока нет.');
   const mcp = showMcp && landing.mcpUrl ? `<p>${link(landing.mcpUrl, 'MCP')}</p>` : '';
   return page('GIS Platform', `${accounts}${mcp}<section><h2>Сервис-провайдеры</h2>${providers}</section>
 <section><h2>Публикации</h2>${publications}</section>`);
@@ -64,7 +83,7 @@ ${link(new URL('/account/login', landing.origin).href, 'Вход')}</nav>` : '';
 
 export function providerPage({ id, pages }: Landing['providers'][number]) {
   return page(id, `<nav aria-label="Платформа">${link('/', 'GIS Platform')}</nav>
-${list(pages.map(({ protocol, url }) => link(url, protocol)), 'Протоколов пока нет.')}`);
+${list(pages.map(({ protocol, url }) => label(protocol, url)), 'Протоколов пока нет.')}`);
 }
 
 function page(title: string, content: string) {

@@ -306,6 +306,10 @@ export function hasProtocolMetadata({ protocol, nested }: { protocol: Publicatio
   return protocol !== 'mvt' || nested;
 }
 
+export function protocolOpenApiUrl(root: URL, route: Parameters<typeof hasProtocolMetadata>[0]) {
+  return hasProtocolMetadata(route) ? `${root.href}/openapi?f=json` : null;
+}
+
 export function managedProviderRuns(config: FeaturesConfig, id: string) {
   const provider = config.providers?.[id];
   return Boolean(provider?.image && (provider.type !== 'martin' ||

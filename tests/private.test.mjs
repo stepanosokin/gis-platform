@@ -1126,6 +1126,10 @@ test('personal grants and revocations apply to the next request for exactly one 
   assert.match(guest, /\/account\/login/);
   assert.match(guest, /\/pygeoapi\/features\/collections\/places/);
   assert.doesNotMatch(guest, /registered-places|private-places|other-private/);
+  const schemaUrl = `${gateway}/pygeoapi/features/openapi?f=json`;
+  const guestSchema = await (await request(schemaUrl)).json();
+  assert.ok(guestSchema.paths['/collections/places/items']);
+  assert.equal(guestSchema.paths['/collections/private-places/items'], undefined);
   assert.match(await landing(options), /\/pygeoapi\/features\/collections\/registered-places/);
   const other = '/pygeoapi/features/collections/other-private/items/central?f=json';
   assert.equal((await request(items, options)).status, 403);
@@ -1133,7 +1137,9 @@ test('personal grants and revocations apply to the next request for exactly one 
   assert.ok(grant.userId);
   assert.equal(grant.publicationId, 'private-places');
   const personalized = await landing(options);
-  assert.ok(personalized.includes(`href="${gateway}${privateCollection}"`));
+  for (const path of ['/pygeoapi/features/collections/places', privateCollection]) {
+    assert.match(personalized, new RegExp(`href="${RegExp.escape(gateway + path)}">[^<]*</a> <a href="${RegExp.escape(schemaUrl)}">OpenAPI</a>`));
+  }
   assert.doesNotMatch(personalized, /other-private/);
   cli(['access', 'grant', 'private-places', '--user-id', grant.userId], 'NO_CHANGE');
   const response = await request(items, options);
@@ -1154,7 +1160,7 @@ test('personal grants and revocations apply to the next request for exactly one 
   assert.deepEqual((await catalog.json()).dataset.map((entry) => new URL(entry['@id']).pathname), [
     '/pygeoapi/features/collections/registered-places', '/pygeoapi/features/collections/places', privateCollection,
   ]);
-  const api = await request('/pygeoapi/features/openapi?f=json', options);
+  const api = await request(schemaUrl, options);
   const openapi = await api.json();
   const operation = openapi.paths['/collections/private-places/items'].get;
   assert.deepEqual(operation.security, [{ session: [] }, { bearer: [] }]);

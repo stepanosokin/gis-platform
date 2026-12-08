@@ -314,6 +314,14 @@ test('explicit provider prefixes isolate publications moved from the built-in in
   }));
   assert.deepEqual(publications.map(({ protocol_root }) => protocol_root), roots.map(({ protocol_root }) => protocol_root));
   assert.deepEqual(protocol_roots, roots);
+  const home = await (await get('/')).text();
+  for (const { id, url, protocol_root } of publications) {
+    const { structuredContent: described } = await mcp('tools/call', {
+      name: 'describe_publication', arguments: { publication_id: id },
+    });
+    assert.match(home, new RegExp(`href="${RegExp.escape(url)}">[^<]*</a> <a href="${RegExp.escape(described.openapi_url)}">OpenAPI</a>`));
+    assert.ok(home.includes(`href="${protocol_root}?f=html">features</a> <a href="${described.openapi_url}">OpenAPI</a>`));
+  }
   const first = (await list({ protocol: 'features', limit: 1 })).structuredContent;
   assert.deepEqual(first.protocol_roots, [roots[0]]);
   const second = (await list({ cursor: first.next_cursor })).structuredContent;
