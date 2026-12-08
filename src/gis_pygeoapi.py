@@ -3,10 +3,12 @@
 import json
 import os
 from copy import deepcopy
+from pathlib import Path
 
 from flask import has_request_context, request
 from pygeoapi import flask_app, l10n
 from pygeoapi.api import API
+from pygeoapi.util import render_j2_template
 from werkzeug.local import LocalProxy
 
 
@@ -43,3 +45,13 @@ if hasattr(l10n, '_cfg_cache'):
 
 flask_app.api_ = LocalProxy(lambda: apis.get(request_protocol(), default_api))
 APP = flask_app.APP
+
+instance_url = os.environ.get('GIS_PYGEOAPI_INSTANCE_URL')
+if instance_url:
+    @APP.get('/_gis_instance_home')
+    def instance_page():
+        protocols = [{'name': profile['name'], 'url': profile['url']} for profile in profiles.values()]
+        return render_j2_template(
+            default_api.config, {'path': str(Path(__file__).parent)}, 'gis_pygeoapi_instance.html',
+            {'url': instance_url, 'protocols': protocols}, default_api.default_locale,
+        )

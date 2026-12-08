@@ -163,11 +163,13 @@ export function providerConfigurationChanged(candidate: FeaturesConfig, previous
 }
 
 const pygeoapiProfileCacheRevision = 29;
+const pygeoapiInstancePageRevision = 30;
 
 export function needsPygeoapiProfileRefresh(config: FeaturesConfig, id: string, previousGatewayRevision?: number) {
   const provider = config.providers?.[id];
-  return provider?.type === 'pygeoapi' && Boolean(provider.api?.protocols) &&
-    (previousGatewayRevision ?? 0) < pygeoapiProfileCacheRevision;
+  if (provider?.type !== 'pygeoapi' || !provider.api?.protocols) return false;
+  const requiredRevision = id === builtInProviderId(config) ? pygeoapiInstancePageRevision : pygeoapiProfileCacheRevision;
+  return (previousGatewayRevision ?? 0) < requiredRevision;
 }
 
 function caddyConfig(config: FeaturesConfig) {
@@ -220,8 +222,9 @@ http://:80 {
   if (!config.auth) publicRoutes.push('openapi', 'collections');
   if (!config.auth && publicIds.length) publicRoutes.push(collectionRoute(publicIds));
 
+  const nativePygeoapiHtmlPolicy = "script-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
   const featuresHtmlPolicy = config.auth ? `
-				header_down Content-Security-Policy "script-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+				header_down Content-Security-Policy "${nativePygeoapiHtmlPolicy}"
 				header_down X-Content-Type-Options nosniff` : '';
   const proxyBuiltInPygeoapi = `reverse_proxy pygeoapi:80 {
 				import gis_public_headers
@@ -328,11 +331,15 @@ ${staticPage('home', '/', 'platform-landing.html')}`;
   const instancePage = instanceRoot ? `
 	@builtInProvider {
 		method GET HEAD
-		path ${instanceRoot} ${instanceRoot}/
+		path ${instanceRoot} ${instanceRoot}/ ${instanceRoot}/static/*
 	}
 	handle @builtInProvider {
 		route {
-			rewrite * /?f=html
+			@instanceAssets path ${instanceRoot}/static/*
+			uri @instanceAssets strip_prefix ${instanceRoot}
+			@instanceHome path ${instanceRoot} ${instanceRoot}/
+			header @instanceHome Content-Security-Policy "${nativePygeoapiHtmlPolicy}"
+			rewrite @instanceHome /_gis_instance_home
 			${proxyBuiltInPygeoapi}
 		}
 	}
@@ -1085,13 +1092,19 @@ async function writeProviderCompose(config: FeaturesConfig, directory: string,
     if (nested) {
       await copyFile(fileURLToPath(new URL('../src/gis_pygeoapi.py', import.meta.url)), join(native, 'gis_pygeoapi.py'));
     }
+    const instanceRoot = !provider.image && builtInProviderRoot(config);
+    if (instanceRoot) {
+      await copyFile(fileURLToPath(new URL('../src/gis_pygeoapi_instance.html', import.meta.url)),
+        join(native, 'gis_pygeoapi_instance.html'));
+    }
     const profiles = nested ? Object.fromEntries(protocols.map((protocol) => [protocol, {
       url: new URL(providerRoot(config, id, protocol), config.publicUrl).href,
       name: apiNames[protocol],
       collections: publicationEntries(config).filter(([, publication]) =>
         publication.provider === id && publication.protocol === protocol).map(([key]) => key),
     }])) : undefined;
-    const environment = { ...pluginEnvironment, ...(profiles && { GIS_PYGEOAPI_PROTOCOLS: JSON.stringify(profiles) }) };
+    const environment = { ...pluginEnvironment, ...(profiles && { GIS_PYGEOAPI_PROTOCOLS: JSON.stringify(profiles) }),
+      ...(instanceRoot && { GIS_PYGEOAPI_INSTANCE_URL: new URL(instanceRoot, config.publicUrl).href }) };
     const command = ['--workers', '1', '--worker-class', 'gevent', '--timeout', '6000',
       '--bind', `0.0.0.0:${provider.api?.port ?? 80}`, nested ? 'gis_pygeoapi:APP' : 'pygeoapi.flask_app:APP'];
     if (!provider.image) {

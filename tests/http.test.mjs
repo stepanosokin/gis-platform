@@ -52,7 +52,7 @@ test('the applied built-in pygeoapi has an instance page and separate protocol r
   const html = await instance.text();
   for (const protocol of ['features', 'maps', 'tiles']) {
     const root = `/pygeoapi/${protocol}`;
-    assert.ok(html.includes(`href="${canonical}${root}?f=html"`), protocol);
+    assert.ok(html.includes(`href="${canonical}${root}/collections?f=html"`), protocol);
     const catalog = await getJson(`${root}/collections?f=json`);
     assert.deepEqual(catalog.collections.map(({ id }) => id), protocol === 'features' ? ['places'] : []);
   }

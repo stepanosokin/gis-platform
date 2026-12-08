@@ -603,6 +603,7 @@ test('one pygeoapi serves nested Features, Maps and Tiles with separate catalogs
   const dggsRoot = '/pydggsapi/dggs';
   const featuresHome = `${featuresRoot}?f=html`;
   assert.match(await (await request(featuresHome)).text(), /<h1>GIS Platform Features<\/h1>/);
+  const catalogs = [['Features', featuresRoot], ['Maps', mapsRoot], ['Tiles', tilesRoot]];
   for (const path of ['/pygeoapi', '/pygeoapi/']) {
     const response = await request(path);
     assert.equal(response.redirected, false, path);
@@ -611,15 +612,26 @@ test('one pygeoapi serves nested Features, Maps and Tiles with separate catalogs
     const page = await response.text();
     assert.match(page, /Powered by/);
     assert.match(page, /<h1>GIS Platform Features, Maps, Tiles<\/h1>/);
-    for (const resource of ['/collections?f=html', '/openapi?f=json', '/conformance?f=html',
-      '/static/css/default.css', '/static/img/favicon.ico']) {
-      assert.ok(page.includes(`href="${gateway}${featuresRoot}${resource}"`), resource);
+    for (const [name, root] of catalogs) {
+      assert.ok(page.includes(`href="${gateway}${root}/collections?f=html">${name}</a>`), name);
+    }
+    assert.ok(page.includes(`href="${gateway}/pygeoapi">Home</a>`));
+    assert.doesNotMatch(page, /View the collections in this service|API Definition|Conformance/);
+    for (const resource of ['/static/css/default.css', '/static/img/favicon.ico']) {
+      assert.ok(page.includes(`href="${gateway}/pygeoapi${resource}"`), resource);
     }
   }
-  assert.match(await (await request(`${mapsRoot}?f=html`)).text(), /<h1>GIS Platform Maps<\/h1>/);
-  assert.match(await (await request(featuresHome)).text(), /<h1>GIS Platform Features<\/h1>/);
-  assert.match((await request(`${featuresRoot}/static/css/default.css`)).headers.get('content-type'), /^text\/css/);
-  assert.match((await request(`${featuresRoot}/static/img/favicon.ico`)).headers.get('content-type'), /^image\//);
+  for (const [name, root] of catalogs) {
+    const protocolHome = await (await request(`${root}?f=html`)).text();
+    assert.ok(protocolHome.includes(`<h1>GIS Platform ${name}</h1>`), name);
+    assert.match((await request(`${root}/collections?f=html`)).headers.get('content-type'), /^text\/html/, name);
+  }
+  const { links: discoveryLinks } = await (await request(`${featuresRoot}?f=json`)).json();
+  for (const [rel, resource] of [['service-desc', 'openapi'], ['conformance', 'conformance'], ['data', 'collections']]) {
+    assert.ok(discoveryLinks.some((link) => link.rel === rel && link.href === `${gateway}${featuresRoot}/${resource}`), rel);
+  }
+  assert.match((await request('/pygeoapi/static/css/default.css')).headers.get('content-type'), /^text\/css/);
+  assert.match((await request('/pygeoapi/static/img/favicon.ico')).headers.get('content-type'), /^image\//);
   assertLandingOpenApi(legacyHome, `${gateway}/features?f=html`, `${gateway}/features/openapi?f=json`, 'provider');
   assertLandingOpenApi(legacyHome, `${gateway}/features?f=html`, `${gateway}/features/openapi?f=json`, 'protocol');
   assertLandingOpenApi(legacyHome, sharedFeatures, `${gateway}/features/openapi?f=json`, 'provider');

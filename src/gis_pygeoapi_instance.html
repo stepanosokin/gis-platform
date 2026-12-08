@@ -1,0 +1,15 @@
+{% set config = dict(config, server=dict(config.server, url=data.url)) %}
+{% extends "_base.html" %}
+{% block extrahead %}
+<style>.crumbs span { display: none; }</style>
+{% endblock %}
+{% block body %}
+<h1>{{ config.metadata.identification.title }}</h1>
+<p>{{ config.metadata.identification.description }}</p>
+<h2>{% trans %}Collections{% endtrans %}</h2>
+<ul>
+  {% for protocol in data.protocols %}
+  <li><a href="{{ protocol.url }}/collections?f=html">{{ protocol.name }}</a></li>
+  {% endfor %}
+</ul>
+{% endblock %}
