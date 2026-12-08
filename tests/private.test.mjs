@@ -11,6 +11,7 @@ import { setTimeout } from 'node:timers/promises';
 import express from 'express';
 import { parse, stringify } from 'yaml';
 import { auth, cookieFrom, emailLink, register, request, session, signIn } from './access-client.mjs';
+import { assertLandingOpenApi } from './platform-landing.mjs';
 import { connectMcp, connectModernMcp, mcpInitialize, mcpRequest, mcpVersion,
   modernMcpRequest, responseMessage } from './mcp-client.mjs';
 import { McpOAuthReauthorizationError, McpOAuthUnavailableError, openMcpOAuthSession,
@@ -1138,7 +1139,7 @@ test('personal grants and revocations apply to the next request for exactly one 
   assert.equal(grant.publicationId, 'private-places');
   const personalized = await landing(options);
   for (const path of ['/pygeoapi/features/collections/places', privateCollection]) {
-    assert.match(personalized, new RegExp(`href="${RegExp.escape(gateway + path)}">[^<]*</a> <a href="${RegExp.escape(schemaUrl)}">OpenAPI</a>`));
+    assertLandingOpenApi(personalized, gateway + path, schemaUrl);
   }
   assert.doesNotMatch(personalized, /other-private/);
   cli(['access', 'grant', 'private-places', '--user-id', grant.userId], 'NO_CHANGE');

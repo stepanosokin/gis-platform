@@ -16,6 +16,7 @@ import { renderVectorTiles } from './mvt-browser.mjs';
 import { executeQgis } from './qgis-client.mjs';
 import { assertRasterPixels, rasterColors } from './maps-fixtures.mjs';
 import { solidPng } from './raster-tile-fixtures.mjs';
+import { assertLandingOpenApi } from './platform-landing.mjs';
 import { connectMcp, connectModernMcp } from './mcp-client.mjs';
 import { startMcpAuthorization } from '../dist/mcp-oauth-client.js';
 import { PNG } from 'pngjs';
@@ -551,12 +552,6 @@ test('one pygeoapi serves nested Features, Maps and Tiles with separate catalogs
   cli('access', 'grant', 'direct', '--email', email);
   await request('/tiles/collections/observations?f=json', 200, bearer);
   const legacyHome = await (await request('/', 200, { Cookie: cookie })).text();
-  const legacyFeatures = `<a href="${gateway}/features?f=html">features</a>`;
-  const legacyFeaturesOpenApi = `${legacyFeatures} <a href="${gateway}/features/openapi?f=json">OpenAPI</a>`;
-  assert.ok(legacyHome.includes(`${legacyFeatures}<ul><li>${legacyFeaturesOpenApi}</li></ul>`));
-  assert.ok(legacyHome.includes(`<li>${sharedFeatures}<ul><li>${legacyFeaturesOpenApi}</li></ul>`));
-  assert.ok(legacyHome.includes(`href="${gateway}/mvt/direct">Observations</a></li>`));
-  assert.ok(legacyHome.includes('<li>mvt</li>'));
   assert.ok(!legacyHome.includes(`${gateway}/mvt/openapi`));
 
   const nested = structuredClone(legacy);
@@ -606,6 +601,31 @@ test('one pygeoapi serves nested Features, Maps and Tiles with separate catalogs
   const tilesRoot = '/pygeoapi/tiles';
   const martinRoot = '/martin/mvt';
   const dggsRoot = '/pydggsapi/dggs';
+  const featuresHome = `${featuresRoot}?f=html`;
+  assert.match(await (await request(featuresHome)).text(), /<h1>GIS Platform Features<\/h1>/);
+  for (const path of ['/pygeoapi', '/pygeoapi/']) {
+    const response = await request(path);
+    assert.equal(response.redirected, false, path);
+    assert.match(response.headers.get('content-type'), /^text\/html/);
+    assert.match(response.headers.get('content-security-policy'), /script-src 'none'/);
+    const page = await response.text();
+    assert.match(page, /Powered by/);
+    assert.match(page, /<h1>GIS Platform Features, Maps, Tiles<\/h1>/);
+    for (const resource of ['/collections?f=html', '/openapi?f=json', '/conformance?f=html',
+      '/static/css/default.css', '/static/img/favicon.ico']) {
+      assert.ok(page.includes(`href="${gateway}${featuresRoot}${resource}"`), resource);
+    }
+  }
+  assert.match(await (await request(`${mapsRoot}?f=html`)).text(), /<h1>GIS Platform Maps<\/h1>/);
+  assert.match(await (await request(featuresHome)).text(), /<h1>GIS Platform Features<\/h1>/);
+  assert.match((await request(`${featuresRoot}/static/css/default.css`)).headers.get('content-type'), /^text\/css/);
+  assert.match((await request(`${featuresRoot}/static/img/favicon.ico`)).headers.get('content-type'), /^image\//);
+  assertLandingOpenApi(legacyHome, `${gateway}/features?f=html`, `${gateway}/features/openapi?f=json`, 'provider');
+  assertLandingOpenApi(legacyHome, `${gateway}/features?f=html`, `${gateway}/features/openapi?f=json`, 'protocol');
+  assertLandingOpenApi(legacyHome, sharedFeatures, `${gateway}/features/openapi?f=json`, 'provider');
+  assertLandingOpenApi(legacyHome, `${gateway}/mvt/direct`, null);
+  assertLandingOpenApi(legacyHome, 'mvt', null, 'protocol');
+  assertLandingOpenApi(legacyHome, 'martin', null, 'provider');
   const tilePath = `${tilesRoot}/collections/observations/tiles/${matrixSet}`;
   const oauth = await startMcpAuthorization(gateway + '/mcp', 'http://127.0.0.1:8765/callback');
   const consent = new URL(oauth.authorizationUrl);
@@ -623,14 +643,16 @@ test('one pygeoapi serves nested Features, Maps and Tiles with separate catalogs
   assert.equal(described.protocol_root, gateway + martinRoot);
   assert.equal(described.openapi_url, `${gateway}${martinRoot}/openapi?f=json`);
   const home = await (await request('/', 200, { Cookie: cookie })).text();
-  for (const [protocol, root] of [['features', featuresRoot], ['maps', mapsRoot], ['tiles', tilesRoot],
-    ['mvt', martinRoot], ['dggs', dggsRoot]]) {
-    assert.ok(home.includes(`>${protocol}</a> <a href="${gateway}${root}/openapi?f=json">OpenAPI</a>`), root);
+  assertLandingOpenApi(home, `${gateway}/pygeoapi`, null, 'provider');
+  assertLandingOpenApi(home, renderer, described.openapi_url, 'provider');
+  for (const [root, page] of [[featuresRoot, featuresRoot + '?f=html'], [mapsRoot, mapsRoot + '?f=html'],
+    [tilesRoot, tilesRoot + '?f=html'], [martinRoot, martinRoot], [dggsRoot, dggsRoot + '/docs']]) {
+    assertLandingOpenApi(home, gateway + page, `${gateway}${root}/openapi?f=json`, 'protocol');
   }
-  assert.ok(home.includes(`href="${described.url}">Observations</a> <a href="${described.openapi_url}">OpenAPI</a>`));
-  const providerPage = await (await request('/pygeoapi')).text();
-  for (const root of [featuresRoot, mapsRoot, tilesRoot]) assert.ok(providerPage.includes(`${root}?f=html`));
-  assert.doesNotMatch(providerPage, />OpenAPI<\/a>/);
+  assertLandingOpenApi(home, described.url, described.openapi_url);
+  const guestHome = await (await request('/')).text();
+  assert.ok(!guestHome.includes(`href="${described.url}"`));
+  assertLandingOpenApi(guestHome, `${gateway}${featuresRoot}/collections/places`, `${gateway}${featuresRoot}/openapi?f=json`);
   const martinSpec = await (await request(described.openapi_url, 200, bearer)).json();
   assert.ok(martinSpec.paths['/direct/{z}/{x}/{y}'].get);
   const paths = [

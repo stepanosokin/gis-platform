@@ -8,7 +8,7 @@ import { builtInProviderId, builtInProviderRoot, configuredProviders, hasGeoJson
   fileSource, serializeFeaturesConfig, usedFileSources, vectorFile, type FeaturesConfig, type Publication } from './config.js';
 import { pinProviderImages } from './provider-images.js';
 import { archiveLegacyOpenApi, closeGateway, compose, diagnoseStack, featuresStackRunning, openGateway, prepareFeaturesStack, providerConfigurationChanged,
-  publicationGrantRemoval, resolveComposeProject, savedSourceFingerprint, savedFileFingerprints, sourceFingerprint,
+  needsPygeoapiProfileRefresh, publicationGrantRemoval, resolveComposeProject, savedSourceFingerprint, savedFileFingerprints, sourceFingerprint,
   startFeaturesStack, fileFingerprints, FeaturesPreflightError, verifyLegacyGatewayTls } from './features-stack.js';
 import { CliError } from './cli-result.js';
 import { mapLibreFiles, mapLibreHashes, writeMapLibreFiles } from './maplibre-style.js';
@@ -39,7 +39,7 @@ const stateDirectory = resolve(process.env.GIS_STATE_DIR ??
 const legacyActiveFile = join(stateDirectory, 'active.json');
 const activeFile = join(stateDirectory, 'status', 'active.json');
 const planDirectory = (planId: string) => join(stateDirectory, 'plans', planId);
-const gatewayRevision = 27;
+const gatewayRevision = 29;
 
 function missing(error: unknown) {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT';
@@ -274,7 +274,8 @@ export async function createPlan(config: FeaturesConfig, yaml?: string,
   const dataChanged = (id: string) => (changedSource && hasGeoJson(config, id)) ||
     usedFileSources(config, id).some(([source]) => changedFiles.has(source));
   const restarted = new Set([...changedProviders, ...Object.keys(config.providers ?? {}).filter((id) =>
-    !!config.providers?.[id]?.image && (dataChanged(id) || providerConfigurationChanged(config, current, id)))]);
+    !!config.providers?.[id]?.image && (dataChanged(id) || providerConfigurationChanged(config, current, id) ||
+      needsPygeoapiProfileRefresh(config, id, currentPlan?.gatewayRevision)))]);
   const builtIn = builtInProviderId(config);
   const mapLibreChanged = (id: string, publication: Publication) => {
     if (!publication.maplibre) return false;
@@ -308,7 +309,7 @@ export async function createPlan(config: FeaturesConfig, yaml?: string,
       changed: JSON.stringify(current?.auth) !== JSON.stringify(config.auth) },
     routesToClose: changed ? affectedRoutes(config, current) : [],
     services: changed ? ['caddy', ...((builtIn || (current && builtInProviderId(current))) &&
-      ((builtIn && dataChanged(builtIn)) || !currentPlan?.yaml ||
+      ((builtIn && (dataChanged(builtIn) || needsPygeoapiProfileRefresh(config, builtIn, currentPlan?.gatewayRevision))) || !currentPlan?.yaml ||
         providerConfigurationChanged(config, current)) ? ['pygeoapi'] : []),
       ...[...restarted].filter((id) => managedProviderRuns(config, id) || (current && managedProviderRuns(current, id)))
         .map((id) => providerServiceName(managedProviderRuns(config, id) ? config : current!, id)),

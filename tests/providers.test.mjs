@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { parse, stringify } from 'yaml';
 import { connectMcp, connectModernMcp, mcpInitialize, mcpRequest, mcpVersion, modernMcpRequest, modernMcpVersion, responseMessage } from './mcp-client.mjs';
 import { startMcpAuthorization } from '../dist/mcp-oauth-client.js';
+import { assertLandingOpenApi } from './platform-landing.mjs';
 
 const run = promisify(execFile);
 const file = process.env.GIS_TEST_CONFIG;
@@ -319,8 +320,8 @@ test('explicit provider prefixes isolate publications moved from the built-in in
     const { structuredContent: described } = await mcp('tools/call', {
       name: 'describe_publication', arguments: { publication_id: id },
     });
-    assert.match(home, new RegExp(`href="${RegExp.escape(url)}">[^<]*</a> <a href="${RegExp.escape(described.openapi_url)}">OpenAPI</a>`));
-    assert.ok(home.includes(`href="${protocol_root}?f=html">features</a> <a href="${described.openapi_url}">OpenAPI</a>`));
+    assertLandingOpenApi(home, url, described.openapi_url);
+    assertLandingOpenApi(home, `${protocol_root}?f=html`, described.openapi_url, 'protocol');
   }
   const first = (await list({ protocol: 'features', limit: 1 })).structuredContent;
   assert.deepEqual(first.protocol_roots, [roots[0]]);

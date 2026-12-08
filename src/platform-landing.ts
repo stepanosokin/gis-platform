@@ -59,31 +59,31 @@ export const landingPolicy = "default-src 'none'; style-src 'unsafe-inline'; bas
 
 const link = (url: string, label: string) => `<a href="${escapeHtml(url)}">${escapeHtml(label)}</a>`;
 const label = (name: string, url?: string) => url ? link(url, name) : escapeHtml(name);
-const openApiLink = (url?: string | null) => url ? ` ${link(url, 'OpenAPI')}` : '';
-const list = (items: string[], empty: string) => items.length
-  ? `<ul>${items.map((item) => `<li>${item}</li>`).join('')}</ul>` : `<p>${empty}</p>`;
+const catalogRow = (title: string, openApiUrl?: string | null, kind?: 'provider' | 'protocol') =>
+  `<tr${kind ? ` class="${kind}"` : ''}><th scope="row">${title}</th><td>${openApiUrl ? link(openApiUrl, 'OpenAPI') : ''}</td></tr>`;
+const catalogTable = (headingId: string, rows: string[], empty: string) => rows.length
+  ? `<table aria-labelledby="${headingId}"><colgroup><col><col class="openapi-column"></colgroup>
+<thead><tr><th scope="col">Название</th><th scope="col">OpenAPI</th></tr></thead><tbody>${rows.join('')}</tbody></table>`
+  : `<p>${empty}</p>`;
 
 export function landingPage(landing: Landing, reader: PublicationReader | null = null, showMcp = false) {
   const accounts = landing.accounts ? `<nav aria-label="Учётная запись">${landing.registrationEnabled === false ? '' :
     link(new URL('/account/register', landing.origin).href, 'Регистрация')}
 ${link(new URL('/account/login', landing.origin).href, 'Вход')}</nav>` : '';
-  const providers = list(landing.providers.map(({ id, url, pages }) => {
+  const providers = landing.providers.flatMap(({ id, url, pages }) => {
     const [firstPage] = pages;
     const singlePage = pages.length === 1 && firstPage && firstPage.protocol !== 'mvt' && !firstPage.secondary
       ? firstPage.url : undefined;
-    const protocols = pages.map(({ protocol, url, openApiUrl }) => label(protocol, url) + openApiLink(openApiUrl));
-    return label(id, url ?? singlePage) + (protocols.length ? list(protocols, '') : '');
-  }), 'Экземпляров пока нет.');
-  const publications = list(landing.publications.flatMap(({ id, title, url, access, openApiUrl }) =>
-    publicationAccess(access, id, reader) === 200 ? [link(url, title) + openApiLink(openApiUrl)] : []), 'Доступных публикаций пока нет.');
+    const schemas = [...new Set(pages.flatMap(({ openApiUrl }) => openApiUrl ? [openApiUrl] : []))];
+    return [catalogRow(label(id, url ?? singlePage), schemas.length === 1 ? schemas[0] : null, 'provider'),
+      ...pages.map(({ protocol, url, openApiUrl }) => catalogRow(label(protocol, url), openApiUrl, 'protocol'))];
+  });
+  const publications = landing.publications.flatMap(({ id, title, url, access, openApiUrl }) =>
+    publicationAccess(access, id, reader) === 200 ? [catalogRow(link(url, title), openApiUrl)] : []);
   const mcp = showMcp && landing.mcpUrl ? `<p>${link(landing.mcpUrl, 'MCP')}</p>` : '';
-  return page('GIS Platform', `${accounts}${mcp}<section><h2>Сервис-провайдеры</h2>${providers}</section>
-<section><h2>Публикации</h2>${publications}</section>`);
-}
-
-export function providerPage({ id, pages }: Landing['providers'][number]) {
-  return page(id, `<nav aria-label="Платформа">${link('/', 'GIS Platform')}</nav>
-${list(pages.map(({ protocol, url }) => label(protocol, url)), 'Протоколов пока нет.')}`);
+  return page('GIS Platform', `${accounts}${mcp}<section><h2 id="providers">Сервис-провайдеры</h2>
+${catalogTable('providers', providers, 'Экземпляров пока нет.')}</section>
+<section><h2 id="publications">Публикации</h2>${catalogTable('publications', publications, 'Доступных публикаций пока нет.')}</section>`);
 }
 
 function page(title: string, content: string) {
@@ -93,6 +93,10 @@ function page(title: string, content: string) {
 <title>${heading}</title><style>
 body{margin:0;background:#f4f6f5;color:#172822;font:1rem/1.5 system-ui,sans-serif}
 main{max-width:44rem;margin:3rem auto;padding:0 1.25rem} h1{line-height:1.15} h2{margin-top:2rem}
-nav{display:flex;gap:1rem;flex-wrap:wrap} li{margin-block:.5rem;overflow-wrap:anywhere} a{color:#215e4e}
+nav{display:flex;gap:1rem;flex-wrap:wrap} a{color:#215e4e}
+table{width:100%;table-layout:fixed;border-collapse:collapse}
+.openapi-column{width:6rem} th,td{padding:.45rem .5rem;border-bottom:1px solid #d5dfda;vertical-align:top}
+th{text-align:left;overflow-wrap:anywhere} tr>:last-child{text-align:right}
+tbody th{font-weight:400} tr.provider th{font-weight:600} tr.protocol th{padding-inline-start:1.5rem}
 </style></head><body><main><h1>${heading}</h1>${content}</main></body></html>`;
 }

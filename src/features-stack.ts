@@ -11,7 +11,7 @@ import { setTimeout } from 'node:timers/promises';
 import { checkServerIdentity, createSecureContext, TLSSocket } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { landingFor, landingPage, landingPolicy, providerPage } from './platform-landing.js';
+import { landingFor, landingPage, landingPolicy } from './platform-landing.js';
 import { parse, stringify } from 'yaml';
 import { mapBboxDescription, mapRelation, mapSize } from './maps-profile.js';
 import { checkTileJson, martinConfig, martinService, runMartin, tileArchivePath, xyzTileRoute } from './martin-profile.js';
@@ -162,6 +162,14 @@ export function providerConfigurationChanged(candidate: FeaturesConfig, previous
     JSON.stringify(pygeoapiConfig(candidate, id)) !== JSON.stringify(pygeoapiConfig(previous, id));
 }
 
+const pygeoapiProfileCacheRevision = 29;
+
+export function needsPygeoapiProfileRefresh(config: FeaturesConfig, id: string, previousGatewayRevision?: number) {
+  const provider = config.providers?.[id];
+  return provider?.type === 'pygeoapi' && Boolean(provider.api?.protocols) &&
+    (previousGatewayRevision ?? 0) < pygeoapiProfileCacheRevision;
+}
+
 function caddyConfig(config: FeaturesConfig) {
   const { host, hostname, origin, protocol, port } = new URL(config.publicUrl);
   const site = config.tls ? `https://${hostname}:443` : ':80';
@@ -215,14 +223,16 @@ http://:80 {
   const featuresHtmlPolicy = config.auth ? `
 				header_down Content-Security-Policy "script-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 				header_down X-Content-Type-Options nosniff` : '';
-  const proxyFeatures = `uri strip_prefix /features
-			reverse_proxy pygeoapi:80 {
+  const proxyBuiltInPygeoapi = `reverse_proxy pygeoapi:80 {
 				import gis_public_headers
 				header_up -Cookie
 				header_up -Authorization
 				header_up -${mcpIdentityHeader}
+				header_up -X-GIS-Protocol
 				header_down Cache-Control no-store${featuresHtmlPolicy}
 			}`;
+  const proxyFeatures = `uri strip_prefix /features
+			${proxyBuiltInPygeoapi}`;
   const metadataRoutes = config.auth ? `
 	@metadata {
 		method GET HEAD
@@ -315,8 +325,18 @@ http://:80 {
 ` : ''}${mcpHost ? staticPage('mcpHome', '/', 'platform-landing-mcp.html', mcpHost) : ''}
 ${staticPage('home', '/', 'platform-landing.html')}`;
   const instanceRoot = builtInProviderRoot(config);
-  const instancePage = instanceRoot
-    ? staticPage('builtInProvider', `${instanceRoot} ${instanceRoot}/`, 'built-in-provider.html') : '';
+  const instancePage = instanceRoot ? `
+	@builtInProvider {
+		method GET HEAD
+		path ${instanceRoot} ${instanceRoot}/
+	}
+	handle @builtInProvider {
+		route {
+			rewrite * /?f=html
+			${proxyBuiltInPygeoapi}
+		}
+	}
+` : '';
   const mcp = mcpHost ? `
 	@mcp {
 		path /mcp${config.auth ? ` ${publicationReaderPath}` : ''}${mcpHost}
@@ -926,8 +946,6 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
   const providerConfig = JSON.stringify(pygeoapiConfig(config), null, 2);
   await writeFile(join(revisionDirectory, 'pygeoapi.yml'), providerConfig);
   await writeFile(join(revisionDirectory, 'platform-landing.html'), landingPage(landing));
-  const builtIn = landing.providers.find(({ url }) => url);
-  if (builtIn) await writeFile(join(revisionDirectory, 'built-in-provider.html'), providerPage(builtIn));
   if (mcpResource) {
     await writeFile(join(revisionDirectory, 'platform-landing-mcp.html'), landingPage(landing, null, true));
     const mcp: McpConfiguration = {
@@ -941,8 +959,9 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
   await writeFile(join(revisionDirectory, 'Caddyfile'), caddyConfig(config));
   const live = mcpResource !== null;
   if (live) await prepareLiveGateway(revisionDirectory, (await gatewayTlsFiles(config, revisionDirectory))?.archived ?? false);
+  let preservedPygeoapiSchemas: ReadonlyMap<string, string> | undefined;
   if (config.providers) {
-    await reuseManagedArtifacts(config, revisionDirectory, previous,
+    preservedPygeoapiSchemas = await reuseManagedArtifacts(config, revisionDirectory, previous,
       sameSource && (!sourceHash || sourceHash === previousHash) && (!options.sourceHash || options.sourceHash === previousHash),
       fileHashes, previousFileHashes);
     const archived = offlineFiles.size && previous
@@ -968,7 +987,7 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
   }
   if (config.providers) {
     await prepareManagedFeatures(config, revisionDirectory, sourceHash,
-      sourceHash ?? (sameSource ? previousHash : null));
+      sourceHash ?? (sameSource ? previousHash : null), preservedPygeoapiSchemas);
     return;
   }
   if (previous && previousHash && sameSource && (!sourceHash || sourceHash === previousHash) &&
@@ -1187,6 +1206,7 @@ const generateOpenApi = '/venv/bin/pygeoapi openapi generate "$PYGEOAPI_CONFIG" 
 
 async function reuseManagedArtifacts(config: FeaturesConfig, directory: string, previous: Revision | undefined,
   sameSourceContent: boolean, fileHashes: Record<string, string | null>, previousFileHashes: Record<string, string | null>) {
+  const preservedPygeoapiSchemas = new Map<string, string>();
   for (const [id, provider] of Object.entries(config.providers ?? {})) {
     const service = serviceName(config, id);
     const draft = service === 'pygeoapi' ? directory : join(directory, service);
@@ -1200,13 +1220,19 @@ async function reuseManagedArtifacts(config: FeaturesConfig, directory: string, 
       : id === builtInProviderId(previous.config);
     if (!exists) continue;
     const native = await nativeProviderDirectory(previous.directory, service);
+    if (needsPygeoapiProfileRefresh(config, id, previous.gatewayRevision)) {
+      // Mount the updated adapter with the unchanged configuration and its saved schema.
+      preservedPygeoapiSchemas.set(id, join(native, 'openapi.json'));
+      continue;
+    }
     const version = basename(service === 'pygeoapi' ? native : join(native, '..'));
     await writeFile(join(draft, 'provider-directory'), version);
   }
+  return preservedPygeoapiSchemas;
 }
 
 async function prepareManagedFeatures(config: FeaturesConfig, directory: string, sourceHash: string | null,
-  savedHash?: string | null) {
+  savedHash?: string | null, preservedPygeoapiSchemas?: ReadonlyMap<string, string>) {
   const documents: Record<string, { url: string; api: FeaturesOpenApi; tiles?: Record<string, { content_type: string }> }> = {};
   const providers = Object.keys(config.providers ?? {});
   const entries = publicationEntries(config);
@@ -1260,8 +1286,9 @@ async function prepareManagedFeatures(config: FeaturesConfig, directory: string,
       continue;
     }
     let api: FeaturesOpenApi;
-    if (mounted !== native) {
-      api = checkOpenApi(await readFile(join(mounted, 'openapi.json'), 'utf8'), url, publications,
+    const savedSchema = preservedPygeoapiSchemas?.get(id) ?? (mounted !== native ? join(mounted, 'openapi.json') : undefined);
+    if (savedSchema) {
+      api = checkOpenApi(await readFile(savedSchema, 'utf8'), url, publications,
         instance?.type === 'pydggsapi' ? '3.1.' : '3.0.');
     } else if (instance?.type === 'pydggsapi') {
       const output = await compose(config, directory, 'run', '--rm', '--no-deps', '-T', service, '--check')

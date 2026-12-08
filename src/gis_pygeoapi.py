@@ -4,8 +4,8 @@ import json
 import os
 from copy import deepcopy
 
-from flask import request
-from pygeoapi import flask_app
+from flask import has_request_context, request
+from pygeoapi import flask_app, l10n
 from pygeoapi.api import API
 from werkzeug.local import LocalProxy
 
@@ -27,5 +27,19 @@ def protocol_api(protocol, profile):
 profiles = json.loads(os.environ['GIS_PYGEOAPI_PROTOCOLS'])
 apis = {protocol: protocol_api(protocol, profile) for protocol, profile in profiles.items()}
 default_api = flask_app.api_
-flask_app.api_ = LocalProxy(lambda: apis.get(request.headers.get('X-GIS-Protocol'), default_api))
+
+
+def request_protocol():
+    protocol = request.headers.get('X-GIS-Protocol') if has_request_context() else None
+    return protocol if protocol in apis else None
+
+
+# pygeoapi 0.24 caches translated configuration by locale within a process.
+# Keep one cache per configuration so HTML uses the requested profile's URLs and metadata.
+if hasattr(l10n, '_cfg_cache'):
+    locale_caches = {protocol: {} for protocol in apis}
+    locale_caches[None] = {}
+    l10n._cfg_cache = LocalProxy(lambda: locale_caches[request_protocol()])
+
+flask_app.api_ = LocalProxy(lambda: apis.get(request_protocol(), default_api))
 APP = flask_app.APP
