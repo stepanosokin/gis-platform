@@ -1,13 +1,13 @@
 import express, { type Express, type Request, type Response } from 'express';
 import type { Pool } from 'pg';
-import { accountPagePolicy, loginForm, page } from './account-pages.js';
+import { accountPagePolicy, loginForm, page as mcpPage } from './account-pages.js';
 import { isPublicationApiToken, mcpAuthorizationMetadata, mcpAuthorizePath, mcpBearerToken, mcpIdentityPath,
   mcpOpaqueSecretPattern, mcpProtectedResource, mcpReadScope, mcpRevokePath, mcpTokenPath, publicationApiGrant,
   publicationApiPath, publicationApiScope, publicationExchangePath } from './mcp-auth-contract.js';
 import { createMcpClientMetadata, isMcpClientId } from './mcp-client-metadata.js';
 import { issueMcpCode, issuePublicationExchange, mcpSecretHash, readMcpToken, redeemMcpCode, redeemPublicationExchange,
   revokeMcpGrant, rotateMcpTokens } from './mcp-oauth-store.js';
-import { escapeHtml } from './platform-landing.js';
+import { escapeHtml } from './platform-navigation.js';
 
 const field = (value: unknown) => typeof value === 'string' ? value : '';
 
@@ -23,7 +23,6 @@ interface AuthorizationSettings {
   resource: string;
   registrationEnabled: boolean;
   revocation: boolean;
-  featuresRoot?: string;
   readSession(req: Request): Promise<{ userId: string; sessionId: string } | undefined>;
   readablePublications(userId: string): Promise<string[]>;
 }
@@ -33,8 +32,6 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
   const { origin } = new URL(resource);
   const publicationResource = origin + publicationApiPath;
   const clients = createMcpClientMetadata();
-  const mcpPage = (title: string, body: string, script = false) =>
-    page(title, body, script, settings.featuresRoot, settings.registrationEnabled);
   const metadata = {
     issuer: origin,
     authorization_endpoint: origin + mcpAuthorizePath,

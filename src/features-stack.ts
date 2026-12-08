@@ -12,6 +12,7 @@ import { checkServerIdentity, createSecureContext, TLSSocket } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { landingFor, landingPage, landingPolicy } from './platform-landing.js';
+import { navigationScript, navigationScriptSource } from './platform-navigation.js';
 import { parse, stringify } from 'yaml';
 import { mapBboxDescription, mapRelation, mapSize } from './maps-profile.js';
 import { checkTileJson, martinConfig, martinService, runMartin, tileArchivePath, xyzTileRoute } from './martin-profile.js';
@@ -144,6 +145,8 @@ export function providerConfigurationChanged(candidate: FeaturesConfig, previous
   id = builtInProviderId(candidate)) {
   if (!previous) return true;
   if (id !== undefined && serviceName(candidate, id) !== serviceName(previous, id)) return true;
+  if (id === builtInProviderId(candidate) && builtInProviderRoot(candidate) &&
+      Boolean(candidate.auth) !== Boolean(previous.auth)) return true;
   if (id !== undefined && JSON.stringify(usedFileSources(candidate, id)) !== JSON.stringify(usedFileSources(previous, id))) {
     return true;
   }
@@ -163,12 +166,12 @@ export function providerConfigurationChanged(candidate: FeaturesConfig, previous
 }
 
 const pygeoapiProfileCacheRevision = 29;
-const pygeoapiInstancePageRevision = 30;
+const pygeoapiNavigationRevision = 32;
 
 export function needsPygeoapiProfileRefresh(config: FeaturesConfig, id: string, previousGatewayRevision?: number) {
   const provider = config.providers?.[id];
   if (provider?.type !== 'pygeoapi' || !provider.api?.protocols) return false;
-  const requiredRevision = id === builtInProviderId(config) ? pygeoapiInstancePageRevision : pygeoapiProfileCacheRevision;
+  const requiredRevision = id === builtInProviderId(config) ? pygeoapiNavigationRevision : pygeoapiProfileCacheRevision;
   return (previousGatewayRevision ?? 0) < requiredRevision;
 }
 
@@ -223,19 +226,24 @@ http://:80 {
   if (!config.auth && publicIds.length) publicRoutes.push(collectionRoute(publicIds));
 
   const nativePygeoapiHtmlPolicy = "script-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
-  const featuresHtmlPolicy = config.auth ? `
-				header_down Content-Security-Policy "${nativePygeoapiHtmlPolicy}"
+  const pygeoapiNavigationPolicy = config.auth
+    ? nativePygeoapiHtmlPolicy.replace("script-src 'none'", `script-src ${navigationScriptSource}; connect-src 'self'; form-action 'self'`)
+    : nativePygeoapiHtmlPolicy;
+  const providerHtmlHeaders = (policy: string) => config.auth ? `
+				header_down Content-Security-Policy "${policy}"
 				header_down X-Content-Type-Options nosniff` : '';
-  const proxyBuiltInPygeoapi = `reverse_proxy pygeoapi:80 {
+  const featuresHtmlPolicy = providerHtmlHeaders(nativePygeoapiHtmlPolicy);
+  const navigationHtmlPolicy = providerHtmlHeaders(pygeoapiNavigationPolicy);
+  const proxyBuiltInPygeoapi = (policy: string) => `reverse_proxy pygeoapi:80 {
 				import gis_public_headers
 				header_up -Cookie
 				header_up -Authorization
 				header_up -${mcpIdentityHeader}
 				header_up -X-GIS-Protocol
-				header_down Cache-Control no-store${featuresHtmlPolicy}
+				header_down Cache-Control no-store${policy}
 			}`;
   const proxyFeatures = `uri strip_prefix /features
-			${proxyBuiltInPygeoapi}`;
+			${proxyBuiltInPygeoapi(featuresHtmlPolicy)}`;
   const metadataRoutes = config.auth ? `
 	@metadata {
 		method GET HEAD
@@ -337,10 +345,10 @@ ${staticPage('home', '/', 'platform-landing.html')}`;
 		route {
 			@instanceAssets path ${instanceRoot}/static/*
 			uri @instanceAssets strip_prefix ${instanceRoot}
-			@instanceHome path ${instanceRoot} ${instanceRoot}/
-			header @instanceHome Content-Security-Policy "${nativePygeoapiHtmlPolicy}"
+			@instanceHome path ${instanceRoot} ${instanceRoot}/${config.auth ? '' : `
+			header @instanceHome Content-Security-Policy "${nativePygeoapiHtmlPolicy}"`}
 			rewrite @instanceHome /_gis_instance_home
-			${proxyBuiltInPygeoapi}
+			${proxyBuiltInPygeoapi(navigationHtmlPolicy)}
 		}
 	}
 ` : '';
@@ -429,7 +437,7 @@ ${webMapAccess}${webMapProtected}
   const legacyFeaturesCors = mcpHost && legacyFeatureIds.length ? corsRoutes('legacyFeaturesCors',
     `path_regexp ^/features/${collectionRoute(legacyFeatureIds, 'features')}$`,
     [...new Set([...webMapOrigins, ...config.cors?.allowed_origins ?? []])]) : '';
-  const managed = config.providers && managedGatewayRoutes(config, collectionRoute, featuresHtmlPolicy);
+  const managed = config.providers && managedGatewayRoutes(config, collectionRoute, featuresHtmlPolicy, navigationHtmlPolicy);
   const routes = managed ? `${mcp}${webMap}${oauth}${home}${accounts}${instancePage}\n${managed.routes}
 	handle {
 		header Cache-Control no-store
@@ -556,13 +564,14 @@ function mapLibreFileServer(recover = false) {
 }
 
 function managedGatewayRoutes(config: FeaturesConfig,
-  collectionRoute: (ids: string[], protocol?: Publication['protocol']) => string, htmlPolicy: string) {
+  collectionRoute: (ids: string[], protocol?: Publication['protocol']) => string, htmlPolicy: string, navigationHtmlPolicy: string) {
   const routes: string[] = [];
   const fallback: string[] = [];
   const publications = publicationEntries(config);
   const origins = [...new Set([new URL(config.publicUrl).origin, ...config.cors?.allowed_origins ?? []])];
   const fileMapOrigins = mcpUrl(config) ? [...origins, 'null'] : origins;
   const metadataFallback = config.auth && publications.every(([, publication]) => publication.access === 'public');
+  const navigationProvider = builtInProviderRoot(config) ? builtInProviderId(config) : undefined;
   for (const [root, route] of providerRoutes(config)) {
     const { protocol, ids, nested } = route;
     const rootIndex = routes.length;
@@ -604,6 +613,7 @@ function managedGatewayRoutes(config: FeaturesConfig,
     for (const id of ids) {
       const providerEntries = entries.filter(([, entry]) => entry.provider === id);
       const instance = config.providers?.[id];
+      const providerHtmlPolicy = id === navigationProvider ? navigationHtmlPolicy : htmlPolicy;
       const api = instance?.api;
       const maps = protocol === 'maps';
       const mapPath = `${root}/collections/*/map`;
@@ -658,7 +668,7 @@ function managedGatewayRoutes(config: FeaturesConfig,
 				header_up -Cookie
 				header_up -Authorization
 				header_up -${mcpIdentityHeader}
-				header_down Cache-Control no-store${swagger ? '' : htmlPolicy}${postgis || mvt || maps || dggs ? `
+				header_down Cache-Control no-store${swagger ? '' : providerHtmlPolicy}${postgis || mvt || maps || dggs ? `
 				@sourceFailure status 5xx
 				handle_response @sourceFailure {
 					header Cache-Control no-store
@@ -1096,6 +1106,9 @@ async function writeProviderCompose(config: FeaturesConfig, directory: string,
     if (instanceRoot) {
       await copyFile(fileURLToPath(new URL('../src/gis_pygeoapi_instance.html', import.meta.url)),
         join(native, 'gis_pygeoapi_instance.html'));
+      const base = await readFile(new URL('../src/gis_pygeoapi_base.html', import.meta.url), 'utf8');
+      await writeFile(join(native, 'gis_pygeoapi_base.html'), base.replace('@@GIS_PLATFORM_NAVIGATION_SCRIPT@@',
+        config.auth ? `<script>${navigationScript}</script>` : ''));
     }
     const profiles = nested ? Object.fromEntries(protocols.map((protocol) => [protocol, {
       url: new URL(providerRoot(config, id, protocol), config.publicUrl).href,

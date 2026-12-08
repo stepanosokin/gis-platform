@@ -101,8 +101,16 @@ test('MCP OAuth grants separate publication API access after explicit browser co
   assert.equal((await offer(old.access_token)).structuredContent?.status, 'publication_consent_required');
 
   const flow = await startMcpAuthorization(`${gateway}/mcp`, callback);
+  const anonymousConsent = await request(flow.authorizationUrl);
+  assert.equal(anonymousConsent.status, 200);
+  const anonymousConsentHtml = await anonymousConsent.text();
+  assert.match(anonymousConsentHtml, /href="\/">На главную<\/a>/);
+  assert.match(anonymousConsentHtml, /data-next="\/account\/oauth\/authorize\?/);
   const consent = await request(flow.authorizationUrl, { headers: { Cookie: cookie } });
-  assert.match(await consent.text(), /HTTP API/);
+  const consentHtml = await consent.text();
+  assert.match(consentHtml, /HTTP API/);
+  assert.match(consentHtml, /href="\/">На главную<\/a>/);
+  assert.doesNotMatch(consentHtml, /Вход выполнен как|>Выйти<\/button>|href="\/account\/(?:profile|login|register)/);
   const approved = await authorizeMcp(flow.authorizationUrl, cookie, { decision: 'allow_publications' });
   assert.equal(approved.status, 303);
   const initial = await flow.exchange(approved.headers.get('location'));
@@ -1126,9 +1134,12 @@ test('personal grants and revocations apply to the next request for exactly one 
   assert.match(guest, /\/account\/register/);
   const loginUrl = guest.match(/href="([^"]*\/account\/login[^"]*)"/)?.[1];
   assert.ok(loginUrl);
+  assert.equal(new URL(loginUrl).origin, gateway);
   const login = await request(loginUrl);
   assert.equal(login.status, 200);
   const loginForm = await login.text();
+  assert.match(loginForm, /href="\/">На главную<\/a>/);
+  assert.doesNotMatch(loginForm, /href="[^"]*\/account\/login/);
   assert.equal((await session(cookie)).user.email, email);
   const signedInHome = await landing(options);
   assert.deepEqual({
@@ -1136,9 +1147,39 @@ test('personal grants and revocations apply to the next request for exactly one 
     offersProfile: /href="[^"]*\/account\/profile"/.test(signedInHome),
     offersGuestLinks: /\/account\/(login|register)/.test(signedInHome),
   }, { returnsToHome: true, offersProfile: true, offersGuestLinks: false });
+  assert.match(signedInHome, /Вход выполнен как <span data-gis-user-name>Grant reader<\/span>/);
+  assert.match(signedInHome, />Выйти<\/button>/);
+  assert.doesNotMatch(signedInHome, /href="\/">На главную/);
+  const profile = await request('/account/profile', options);
+  assert.equal(profile.headers.get('cache-control'), 'no-store');
+  const profilePage = await profile.text();
+  assert.match(profilePage, /Вход выполнен как <span data-gis-user-name>Grant reader<\/span>/);
+  assert.match(profilePage, /href="\/">На главную<\/a>/);
+  assert.doesNotMatch(profilePage, /href="[^"]*\/account\/(?:login|register|profile)|>Features<\/a>/);
+  assert.equal([...profilePage.matchAll(/>Выйти<\/button>/g)].length, 1);
+  const device = await request('/mcp/web-map/v1/device', {
+    method: 'POST', headers: { Origin: 'null' },
+    body: new URLSearchParams({ publication_ids: 'registered-places' }),
+  });
+  assert.equal(device.status, 200);
+  const webMapConsent = await request((await device.json()).verification_uri_complete, options);
+  assert.equal(webMapConsent.status, 200);
+  const webMapConsentHtml = await webMapConsent.text();
+  assert.match(webMapConsentHtml, /href="\/">На главную<\/a>/);
+  assert.match(webMapConsentHtml, /<button name="decision" value="allow">/);
+  assert.doesNotMatch(webMapConsentHtml, /Вход выполнен как|>Выйти<\/button>|href="\/account\/(?:profile|login|register)/);
   assert.match(guest, /\/pygeoapi\/features\/collections\/places/);
   assert.doesNotMatch(guest, /registered-places|private-places|other-private/);
   const schemaUrl = `${gateway}/pygeoapi/features/openapi?f=json`;
+  for (const path of ['collections', 'conformance', 'openapi']) {
+    const metadata = await request(`/pygeoapi/features/${path}?f=html`, options);
+    assert.equal(metadata.status, 200);
+    assert.equal(metadata.headers.get('cache-control'), 'no-store');
+    const html = await metadata.text();
+    assert.match(html, /href="\/">На главную<\/a>/);
+    assert.match(html, /Вход выполнен как/);
+    assert.match(html, /data-gis-user-name>Grant reader<\/span>/);
+  }
   const guestSchema = await (await request(schemaUrl)).json();
   assert.ok(guestSchema.paths['/collections/places/items']);
   assert.equal(guestSchema.paths['/collections/private-places/items'], undefined);
@@ -1195,7 +1236,7 @@ test('personal grants and revocations apply to the next request for exactly one 
   assert.equal(await session(cookie), null);
   const signedOutHome = await landing(options);
   assert.match(signedOutHome, /\/account\/login/);
-  assert.doesNotMatch(signedOutHome, /\/account\/profile|registered-places/);
+  assert.doesNotMatch(signedOutHome, /\/account\/profile|registered-places|Вход выполнен как|>Выйти<\/button>/);
 });
 
 test('a confirmed administrator can read all modes and an ordinary account lacks private access', async () => {

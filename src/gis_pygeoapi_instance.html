@@ -1,7 +1,7 @@
 {% set config = dict(config, server=dict(config.server, url=data.url)) %}
 {% extends "_base.html" %}
 {% block extrahead %}
-<style>.crumbs span { display: none; }</style>
+<style>.crumbs .col-sm-12 > span { display: none; }</style>
 {% endblock %}
 {% block body %}
 <h1>{{ config.metadata.identification.title }}</h1>

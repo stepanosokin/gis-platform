@@ -5,7 +5,7 @@ import { configuredProviders, pinnedImage, providerProtocols, providerServiceNam
   type FeaturesConfig } from './config.js';
 import { compose } from './features-stack.js';
 import { withConfirmedConfiguration } from './plans.js';
-import { escapeHtml } from './platform-landing.js';
+import { escapeHtml } from './platform-navigation.js';
 
 function publicationRows(config: FeaturesConfig) {
   return publicationEntries(config).map(([id, publication]) => ({

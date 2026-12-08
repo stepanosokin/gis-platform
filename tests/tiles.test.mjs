@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { copyFile, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
@@ -604,13 +604,21 @@ test('one pygeoapi serves nested Features, Maps and Tiles with separate catalogs
   const featuresHome = `${featuresRoot}?f=html`;
   assert.match(await (await request(featuresHome)).text(), /<h1>GIS Platform Features<\/h1>/);
   const catalogs = [['Features', featuresRoot], ['Maps', mapsRoot], ['Tiles', tilesRoot]];
+  const assertProviderNavigation = (response, html) => {
+    assert.match(html, /<a href="\/"[^>]*>На главную<\/a>/);
+    const script = html.match(/<script>([^<]*?account\/navigation[\s\S]*?)<\/script>/)?.[1];
+    assert.ok(script, 'native page loads navigation from GIS Platform');
+    const hash = createHash('sha256').update(script).digest('base64');
+    assert.ok(response.headers.get('content-security-policy').includes(`script-src 'sha256-${hash}'; connect-src 'self';`));
+  };
   for (const path of ['/pygeoapi', '/pygeoapi/']) {
     const response = await request(path);
     assert.equal(response.redirected, false, path);
     assert.match(response.headers.get('content-type'), /^text\/html/);
-    assert.match(response.headers.get('content-security-policy'), /script-src 'none'/);
     const page = await response.text();
     assert.match(page, /Powered by/);
+    assertProviderNavigation(response, page);
+    assert.doesNotMatch(page, /nested-reader@example\.test/);
     assert.match(page, /<h1>GIS Platform Features, Maps, Tiles<\/h1>/);
     for (const [name, root] of catalogs) {
       assert.ok(page.includes(`href="${gateway}${root}/collections?f=html">${name}</a>`), name);
@@ -622,10 +630,18 @@ test('one pygeoapi serves nested Features, Maps and Tiles with separate catalogs
     }
   }
   for (const [name, root] of catalogs) {
-    const protocolHome = await (await request(`${root}?f=html`)).text();
+    const response = await request(`${root}?f=html`);
+    const protocolHome = await response.text();
     assert.ok(protocolHome.includes(`<h1>GIS Platform ${name}</h1>`), name);
+    assertProviderNavigation(response, protocolHome);
     assert.match((await request(`${root}/collections?f=html`)).headers.get('content-type'), /^text\/html/, name);
   }
+  const providerNavigation = await request('/account/navigation', 200, { Cookie: cookie });
+  assert.equal(providerNavigation.headers.get('cache-control'), 'no-store');
+  assert.match(await providerNavigation.text(), /Вход выполнен как/);
+  const guestNavigation = await (await request('/account/navigation')).text();
+  assert.match(guestNavigation, />Войти<\/a>/);
+  assert.doesNotMatch(guestNavigation, /Вход выполнен как|>Выйти<\/button>/);
   const { links: discoveryLinks } = await (await request(`${featuresRoot}?f=json`)).json();
   for (const [rel, resource] of [['service-desc', 'openapi'], ['conformance', 'conformance'], ['data', 'collections']]) {
     assert.ok(discoveryLinks.some((link) => link.rel === rel && link.href === `${gateway}${featuresRoot}/${resource}`), rel);
@@ -777,6 +793,19 @@ print(len(list(layer.getFeatures())))`);
   await request(`${tilePath}/2/1/2?f=mvt`, 403, bearer);
   const revoked = await (await request(`${tilesRoot}/conformance`, 200, bearer)).json();
   assert.ok(!revoked.conformsTo.some((item) => item.includes('/spec/ogcapi-tiles-')));
+  const withoutAuth = structuredClone(nested);
+  delete withoutAuth.auth;
+  for (const entry of Object.values(withoutAuth.publications)) entry.access = 'public';
+  await apply(withoutAuth);
+  const publicProvider = await (await request('/pygeoapi')).text();
+  assert.match(publicProvider, /<a href="\/"[^>]*>На главную<\/a>/);
+  assert.doesNotMatch(publicProvider, /fetch\('\/account\/navigation'\)|>Войти<\/a>|>Выйти<\/button>/);
+  const publicCatalog = await (await request(`${featuresRoot}/collections?f=html`)).text();
+  assert.match(publicCatalog, /href="\/">На главную<\/a>/);
+  assert.doesNotMatch(publicCatalog, /\/account\/(?:login|register)|>Выйти<\/button>/);
+  await apply(nested);
+  const restoredProvider = await request('/pygeoapi');
+  assertProviderNavigation(restoredProvider, await restoredProvider.text());
   const rollback = cli('config', 'plan', '--rollback-to', previous.planId);
   cli('config', 'apply', rollback.planId);
   await request('/tiles/collections/observations?f=json', 403, bearer);

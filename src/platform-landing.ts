@@ -2,6 +2,7 @@ import { builtInProviderId, builtInProviderRoot, configuredProviders, protocolOp
   type FeaturesConfig, type Publication } from './config.js';
 import { publicationAccess, type PublicationReader } from './publication-access.js';
 import { mcpUrl } from './mcp-config.js';
+import { escapeHtml, navigationScriptSource, platformNavigation, type Navigation } from './platform-navigation.js';
 
 interface ProtocolPage {
   protocol: Publication['protocol'];
@@ -17,11 +18,6 @@ export interface Landing {
   mcpUrl?: string | null;
   providers: { id: string; url?: string; pages: ProtocolPage[] }[];
   publications: { id: string; title: string; url: string; access: Publication['access']; openApiUrl?: string | null }[];
-}
-
-export function escapeHtml(value: string) {
-  return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 }
 
 export function landingFor(config: FeaturesConfig): Landing {
@@ -55,7 +51,7 @@ export function landingFor(config: FeaturesConfig): Landing {
       url: publicationUrl(config, id, publication), openApiUrl: openApiUrls.get(publicationRoot(config, publication)) })) };
 }
 
-export const landingPolicy = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'";
+export const landingPolicy = `default-src 'none'; script-src ${navigationScriptSource}; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'`;
 
 const link = (url: string, label: string) => `<a href="${escapeHtml(url)}">${escapeHtml(label)}</a>`;
 const label = (name: string, url?: string) => url ? link(url, name) : escapeHtml(name);
@@ -66,16 +62,10 @@ const catalogTable = (headingId: string, rows: string[], empty: string) => rows.
 <thead><tr><th scope="col">Название</th><th scope="col">OpenAPI</th></tr></thead><tbody>${rows.join('')}</tbody></table>`
   : `<p>${empty}</p>`;
 
-export function landingPage(landing: Landing, reader: PublicationReader | null = null, showMcp = false, signedIn = false) {
-  let accounts = '';
-  if (landing.accounts) {
-    const accountLink = (path: string, title: string) => link(new URL(path, landing.origin).href, title);
-    const accountLinks = signedIn ? [accountLink('/account/profile', 'Профиль')] : [
-      ...(landing.registrationEnabled === false ? [] : [accountLink('/account/register', 'Регистрация')]),
-      accountLink('/account/login?return=%2F', 'Вход'),
-    ];
-    accounts = `<nav aria-label="Учётная запись">${accountLinks.join('\n')}</nav>`;
-  }
+export function landingPage(landing: Landing, reader: PublicationReader | null = null, showMcp = false,
+  user?: NonNullable<Navigation['accounts']>['user']) {
+  const accounts = platformNavigation({ path: '/', accountOrigin: landing.origin, accounts: landing.accounts
+    ? { registrationEnabled: landing.registrationEnabled !== false, user } : undefined });
   const providers = landing.providers.flatMap(({ id, url, pages }) => {
     const [firstPage] = pages;
     const singlePage = pages.length === 1 && firstPage && firstPage.protocol !== 'mvt' && !firstPage.secondary
@@ -99,7 +89,7 @@ function page(title: string, content: string) {
 <title>${heading}</title><style>
 body{margin:0;background:#f4f6f5;color:#172822;font:1rem/1.5 system-ui,sans-serif}
 main{max-width:44rem;margin:3rem auto;padding:0 1.25rem} h1{line-height:1.15} h2{margin-top:2rem}
-nav{display:flex;gap:1rem;flex-wrap:wrap} a{color:#215e4e}
+nav{display:flex;align-items:center;gap:1rem;flex-wrap:wrap} a{color:#215e4e} nav button{font:inherit;cursor:pointer}
 table{width:100%;table-layout:fixed;border-collapse:collapse}
 .openapi-column{width:6rem} th,td{padding:.45rem .5rem;border-bottom:1px solid #d5dfda;vertical-align:top}
 th{text-align:left;overflow-wrap:anywhere} tr>:last-child{text-align:right}

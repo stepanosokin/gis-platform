@@ -173,28 +173,39 @@ app.use((_req, res, next) => {
   res.set('X-Content-Type-Options', 'nosniff');
   next();
 });
-mountAccountPages(app, settings.featuresRoot, registrationEnabled);
 const authHandler = toNodeHandler(auth);
 async function readSession(req: Request) {
   return auth.api.getSession({ headers: fromNodeHeaders(req.headers), query: { disableRefresh: true } });
 }
+const browserSessions = new WeakMap<Request, ReturnType<typeof readSession>>();
+function browserSession(req: Request) {
+  const session = browserSessions.get(req) ?? readSession(req);
+  browserSessions.set(req, session);
+  return session;
+}
 function activeSession(session: Awaited<ReturnType<typeof readSession>>) {
   return session?.user.emailVerified && session.user.active ? session : null;
 }
+async function navigationAccounts(req: Request) {
+  const session = activeSession(await browserSession(req));
+  return { registrationEnabled, user: session ? { name: session.user.name } : undefined };
+}
+mountAccountPages(app, settings.featuresRoot, registrationEnabled, navigationAccounts);
+
 async function signInSession(req: Request) {
   const session = activeSession(await readSession(req));
   return session ? { userId: session.user.id, sessionId: session.session.id } : undefined;
 }
 
 if (settings.webMapPublications) mountWebMapAccess(app, pool, {
-  origin: settings.origin, featuresRoot: settings.featuresRoot, secret: authSecret, registrationEnabled,
+    origin: settings.origin, secret: authSecret,
   publications: webMapPublications, modes: publicationModes, session: signInSession,
   reader: (userId) => readPublicationReader(pool, userId, administratorEmails),
 });
 
 if (settings.mcpResource) {
   mountMcpAuthorization(app, pool, {
-    resource: settings.mcpResource, registrationEnabled, featuresRoot: settings.featuresRoot,
+    resource: settings.mcpResource, registrationEnabled,
     revocation: settings.mcpRevocation === true,
     readSession: signInSession,
     readablePublications: async (userId) => {
@@ -229,10 +240,10 @@ async function readPublicationIdentity(req: Request, publication?: readonly [str
     await pool.query('SELECT 1');
     return null;
   }
-  const session = await readSession(req);
+  const session = await browserSession(req);
   if (session) {
     const reader = await readPublicationReader(pool, session.user.id, administratorEmails);
-    return reader?.emailVerified ? { reader, userId: session.user.id, tokenId: undefined, browserSession: true } : null;
+    return reader?.emailVerified ? { reader, userId: session.user.id, tokenId: undefined } : null;
   }
   // Without a session cookie Better Auth can return before checking PostgreSQL.
   await pool.query('SELECT 1');
@@ -240,7 +251,7 @@ async function readPublicationIdentity(req: Request, publication?: readonly [str
 }
 
 async function publicationReader(req: Request, res: Response, publication?: readonly [string, Publication['access']]):
-  Promise<{ reader: PublicationReader | null; status: 200 | 401 | 403; signedIn: boolean }> {
+  Promise<{ reader: PublicationReader | null; status: 200 | 401 | 403 }> {
   const requestId = req.get('X-GIS-Request-Id') ?? randomUUID();
   res.set('X-Request-Id', requestId);
   let identity: Awaited<ReturnType<typeof readPublicationIdentity>> = null;
@@ -248,12 +259,11 @@ async function publicationReader(req: Request, res: Response, publication?: read
   try {
     identity = await readPublicationIdentity(req, publication);
     status = publication ? publicationAccess(publication[1], publication[0], identity?.reader ?? null) : 200;
-    return { reader: identity?.reader ?? null, status,
-      signedIn: Boolean(identity?.reader.active && 'browserSession' in identity) };
+    return { reader: identity?.reader ?? null, status };
   } catch (error) {
     if (publication ? publication[1] !== 'public' : hasProtectedPublications) throw error;
     status = 200;
-    return { reader: null, status, signedIn: false };
+    return { reader: null, status };
   } finally {
     const identified = identity?.reader.active || publication?.[1] !== 'public' ? identity : null;
     console.info(JSON.stringify({ event: 'publication.request', requestId, publicationId: publication?.[0],
@@ -263,9 +273,12 @@ async function publicationReader(req: Request, res: Response, publication?: read
 
 app.get('/', async (req, res) => {
   if (!settings.landing) return res.sendStatus(404);
-  const access = await publicationReader(req, res).catch(() => null);
+  const [access, accounts] = await Promise.all([
+    publicationReader(req, res).catch(() => null),
+    navigationAccounts(req).catch(() => null),
+  ]);
   res.set('Content-Security-Policy', landingPolicy).type('html')
-    .send(landingPage(settings.landing, access?.reader ?? null, req.get('X-GIS-MCP-Available') === 'true', access?.signedIn));
+    .send(landingPage(settings.landing, access?.reader ?? null, req.get('X-GIS-MCP-Available') === 'true', accounts?.user));
 });
 
 async function requireActiveSession(req: Request, res: Response, next: NextFunction) {
@@ -337,7 +350,7 @@ app.get('/internal/authorize/:publicationId', async (req, res) => {
 });
 mountFeaturesMetadata(app, settings.publications, `${secureCookies ? '__Secure-' : ''}gis.session_token`,
   async (req, res) => (await publicationReader(req, res)).reader,
-  settings.managedFeatures ? await readManagedMetadata() : undefined);
+  settings.managedFeatures ? await readManagedMetadata() : undefined, navigationAccounts);
 app.get('/internal/ready', async (_req, res) => {
   await pool.query('SELECT 1');
   res.sendStatus(204);

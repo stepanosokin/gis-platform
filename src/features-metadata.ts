@@ -1,7 +1,8 @@
 import type { Express, Request, Response } from 'express';
 import { readFile } from 'node:fs/promises';
 import { stringify } from 'yaml';
-import { page } from './account-pages.js';
+import { accountPagePolicy, page } from './account-pages.js';
+import type { Navigation } from './platform-navigation.js';
 import type { Publication } from './config.js';
 import { publicationAccess, type PublicationReader } from './publication-access.js';
 import { probeHealth, type HealthEndpoint } from './publication-health.js';
@@ -123,16 +124,22 @@ function requestedFormat(req: Request, supported: (keyof typeof mediaTypes)[]) {
 
 export function mountFeaturesMetadata(app: Express, modes: Record<string, Publication['access']>, cookieName: string,
   readReader: (req: Request, res: Response) => Promise<PublicationReader | null>,
-  managed?: Record<string, ManagedMetadata>) {
+  managed?: Record<string, ManagedMetadata>, readAccounts?: (req: Request) => Promise<Navigation['accounts']>) {
   for (const [root, metadata] of Object.entries(managed ?? { '/features': undefined })) {
-    mountRoot(app, modes, cookieName, readReader, root, metadata);
+    mountRoot(app, modes, cookieName, readReader, root, metadata, readAccounts);
   }
 }
 
 function mountRoot(app: Express, modes: Record<string, Publication['access']>, cookieName: string,
-  readReader: (req: Request, res: Response) => Promise<PublicationReader | null>, root: string, metadata?: ManagedMetadata) {
+  readReader: (req: Request, res: Response) => Promise<PublicationReader | null>, root: string, metadata?: ManagedMetadata,
+  readAccounts?: (req: Request) => Promise<Navigation['accounts']>) {
   const publications = new Map(Object.entries(modes));
   const title = metadata?.api.info?.title ?? 'Features';
+  async function sendPage(req: Request, res: Response, heading: string, content: string) {
+    const accounts = await readAccounts?.(req);
+    return res.vary('Cookie').set('Content-Security-Policy', accountPagePolicy())
+      .send(page(heading, content, false, { path: req.path, accounts }));
+  }
   const tiles = metadata?.tileCatalog;
   if (tiles) {
     app.get(root, (_req, res) => res.json({ title, links: [
@@ -175,8 +182,8 @@ function mountRoot(app: Express, modes: Record<string, Publication['access']>, c
       conformsTo = [...new Set([...conformance.common, ...Object.entries(conformance.publications)
         .filter(([id]) => canRead(publications, id, reader)).flatMap(([, classes]) => classes)])].sort();
     }
-    if (representation === 'html') return res.send(page(`${title} conformance`,
-      `<ul>${conformsTo.map((uri) => `<li>${escapeHtml(uri)}</li>`).join('')}</ul>`, false, root));
+    if (representation === 'html') return sendPage(req, res, `${title} conformance`,
+      `<ul>${conformsTo.map((uri) => `<li>${escapeHtml(uri)}</li>`).join('')}</ul>`);
     res.json({ conformsTo });
   });
   app.use([`${root}/openapi`, `${root}/collections`], (_req, res, next) => {
@@ -221,7 +228,7 @@ function mountRoot(app: Express, modes: Record<string, Publication['access']>, c
       const rows = catalog.collections.map(({ id, title, description, status }) =>
         `<li><a href="${root}/collections/${encodeURIComponent(id)}?f=html">${escapeHtml(title)}</a>` +
         `${status === 'unavailable' ? ' <span>Unavailable</span>' : ''}${description ? `<p>${escapeHtml(description)}</p>` : ''}</li>`);
-      return res.send(page(`${title} collections`, rows.length ? `<ul>${rows.join('')}</ul>` : '<p>No collections available.</p>', false, root));
+      return sendPage(req, res, `${title} collections`, rows.length ? `<ul>${rows.join('')}</ul>` : '<p>No collections available.</p>');
     }
     res.json(catalog);
   });
@@ -233,8 +240,8 @@ function mountRoot(app: Express, modes: Record<string, Publication['access']>, c
     annotateOpenApi(api, publications, reader, cookieName, Boolean(tiles));
     if (representation === 'yaml') return res.type('application/yaml').send(stringify(api));
     if (representation === 'html') {
-      return res.send(page(`${title} OpenAPI`, `<p><a href="${root}/openapi?f=json">OpenAPI JSON</a></p>` +
-        `<pre>${escapeHtml(JSON.stringify(api, null, 2))}</pre>`, false, root));
+      return sendPage(req, res, `${title} OpenAPI`, `<p><a href="${root}/openapi?f=json">OpenAPI JSON</a></p>` +
+        `<pre>${escapeHtml(JSON.stringify(api, null, 2))}</pre>`);
     }
     res.type(`application/vnd.oai.openapi+json;version=${api.openapi?.startsWith('3.1.') ? '3.1' : '3.0'}`).json(api);
   });

@@ -1,8 +1,8 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import express, { type Express, type Request, type Response } from 'express';
 import type { Pool } from 'pg';
-import { accountPagePolicy, loginForm, page } from './account-pages.js';
-import { escapeHtml } from './platform-landing.js';
+import { accountPagePolicy, loginForm, page as render } from './account-pages.js';
+import { escapeHtml } from './platform-navigation.js';
 import { publicationAccess, type PublicationReader } from './publication-access.js';
 import { publicationBearer } from './personal-tokens.js';
 import { publicationIdPattern, webMapConsentPath, webMapDeviceGrant, webMapDevicePath, webMapDescriptorPath, webMapPath,
@@ -14,8 +14,6 @@ import type { Publication } from './config.js';
 type Session = { userId: string; sessionId: string };
 type Settings = {
   origin: string;
-  featuresRoot?: string;
-  registrationEnabled: boolean;
   secret: string;
   publications: ReadonlyMap<string, WebMapPublication>;
   modes: ReadonlyMap<string, Publication['access']>;
@@ -39,8 +37,6 @@ export function mountWebMapAccess(app: Express, pool: Pool, settings: Settings) 
   const { origin, publications, modes } = settings;
   const resource = origin + webMapPath;
   const form = express.urlencoded({ extended: false, limit: '4kb', parameterLimit: 5 });
-  const render = (title: string, body: string, script = false) =>
-    page(title, body, script, settings.featuresRoot, settings.registrationEnabled);
   const unavailable = (res: Response) => res.status(404).send(render('Запрос недоступен',
     '<p>Вернитесь к карте и запросите доступ снова.</p>'));
   const approvedBy = (ids: string[], reader: PublicationReader | null) => ids.filter((id) => {

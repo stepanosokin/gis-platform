@@ -1,0 +1,6 @@
+{% extends "gis_upstream_base.html" %}
+{% block crumbs %}
+{{ super() }}
+<div data-gis-provider-navigation><a href="/" lang="ru">На главную</a></div>
+@@GIS_PLATFORM_NAVIGATION_SCRIPT@@
+{% endblock %}
