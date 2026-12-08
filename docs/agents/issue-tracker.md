@@ -26,7 +26,8 @@ When it says "fetch the relevant ticket", read the corresponding issue.
 
 1. Before implementation, check that the environments and data required by the acceptance criteria are available. Surface any gap early. The selected test level determines the scope of new tests. Require verification at the public deployment to close a child ticket when its own acceptance criteria explicitly call for it. Track release-wide public verification in the parent specification.
 2. After verification, update the issue checklist and record what ran and where. If a local substitute represents an external service, record what the local check proved and what remains for the target environment. If the user agrees to change a criterion, record the revised criterion and any assumptions in the issue.
-3. Close the issue when all agreed criteria are checked. Read back the issue state before reporting completion. If a criterion remains open, report it with the evidence still needed.
+3. Before closing a parent specification, match its checklist to the verified results in the child issues and any release-wide acceptance record. Link each criterion to its evidence and update any statement that still describes verified work as pending.
+4. Close the issue when all agreed criteria are checked. Read back the issue state before reporting completion. If a criterion remains open, report it with the evidence still needed.
 
 ## Pull requests as a triage surface
 
