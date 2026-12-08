@@ -177,7 +177,7 @@ export function mountAccountPages(app: Express, featuresRoot = '/features', regi
     app.get('/account/register', (_req, res) => res.send(render('Register', form('sign-up/email',
       nameField + emailField + passwordField('password', 'Password', 'new-password'), 'Create account'), true)));
   }
-  app.get('/account/login', (_req, res) => res.send(render('Sign in', loginForm(), true)));
+  app.get('/account/login', (req, res) => res.send(render('Sign in', loginForm(req.query.return === '/' ? '/' : undefined), true)));
   app.get('/account/check-email', (_req, res) => res.send(render('Check your email',
     '<p>If the address is eligible, we sent a link to confirm it.</p>')));
   app.get('/account/verified', (req, res) => res.send(req.query.error

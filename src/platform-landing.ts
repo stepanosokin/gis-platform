@@ -66,10 +66,16 @@ const catalogTable = (headingId: string, rows: string[], empty: string) => rows.
 <thead><tr><th scope="col">Название</th><th scope="col">OpenAPI</th></tr></thead><tbody>${rows.join('')}</tbody></table>`
   : `<p>${empty}</p>`;
 
-export function landingPage(landing: Landing, reader: PublicationReader | null = null, showMcp = false) {
-  const accounts = landing.accounts ? `<nav aria-label="Учётная запись">${landing.registrationEnabled === false ? '' :
-    link(new URL('/account/register', landing.origin).href, 'Регистрация')}
-${link(new URL('/account/login', landing.origin).href, 'Вход')}</nav>` : '';
+export function landingPage(landing: Landing, reader: PublicationReader | null = null, showMcp = false, signedIn = false) {
+  let accounts = '';
+  if (landing.accounts) {
+    const accountLink = (path: string, title: string) => link(new URL(path, landing.origin).href, title);
+    const accountLinks = signedIn ? [accountLink('/account/profile', 'Профиль')] : [
+      ...(landing.registrationEnabled === false ? [] : [accountLink('/account/register', 'Регистрация')]),
+      accountLink('/account/login?return=%2F', 'Вход'),
+    ];
+    accounts = `<nav aria-label="Учётная запись">${accountLinks.join('\n')}</nav>`;
+  }
   const providers = landing.providers.flatMap(({ id, url, pages }) => {
     const [firstPage] = pages;
     const singlePage = pages.length === 1 && firstPage && firstPage.protocol !== 'mvt' && !firstPage.secondary

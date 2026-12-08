@@ -232,7 +232,7 @@ async function readPublicationIdentity(req: Request, publication?: readonly [str
   const session = await readSession(req);
   if (session) {
     const reader = await readPublicationReader(pool, session.user.id, administratorEmails);
-    return reader?.emailVerified ? { reader, userId: session.user.id, tokenId: undefined } : null;
+    return reader?.emailVerified ? { reader, userId: session.user.id, tokenId: undefined, browserSession: true } : null;
   }
   // Without a session cookie Better Auth can return before checking PostgreSQL.
   await pool.query('SELECT 1');
@@ -240,7 +240,7 @@ async function readPublicationIdentity(req: Request, publication?: readonly [str
 }
 
 async function publicationReader(req: Request, res: Response, publication?: readonly [string, Publication['access']]):
-  Promise<{ reader: PublicationReader | null; status: 200 | 401 | 403 }> {
+  Promise<{ reader: PublicationReader | null; status: 200 | 401 | 403; signedIn: boolean }> {
   const requestId = req.get('X-GIS-Request-Id') ?? randomUUID();
   res.set('X-Request-Id', requestId);
   let identity: Awaited<ReturnType<typeof readPublicationIdentity>> = null;
@@ -248,11 +248,12 @@ async function publicationReader(req: Request, res: Response, publication?: read
   try {
     identity = await readPublicationIdentity(req, publication);
     status = publication ? publicationAccess(publication[1], publication[0], identity?.reader ?? null) : 200;
-    return { reader: identity?.reader ?? null, status };
+    return { reader: identity?.reader ?? null, status,
+      signedIn: Boolean(identity?.reader.active && 'browserSession' in identity) };
   } catch (error) {
     if (publication ? publication[1] !== 'public' : hasProtectedPublications) throw error;
     status = 200;
-    return { reader: null, status };
+    return { reader: null, status, signedIn: false };
   } finally {
     const identified = identity?.reader.active || publication?.[1] !== 'public' ? identity : null;
     console.info(JSON.stringify({ event: 'publication.request', requestId, publicationId: publication?.[0],
@@ -262,9 +263,9 @@ async function publicationReader(req: Request, res: Response, publication?: read
 
 app.get('/', async (req, res) => {
   if (!settings.landing) return res.sendStatus(404);
-  const reader = await publicationReader(req, res).then((identity) => identity.reader, () => null);
+  const access = await publicationReader(req, res).catch(() => null);
   res.set('Content-Security-Policy', landingPolicy).type('html')
-    .send(landingPage(settings.landing, reader, req.get('X-GIS-MCP-Available') === 'true'));
+    .send(landingPage(settings.landing, access?.reader ?? null, req.get('X-GIS-MCP-Available') === 'true', access?.signedIn));
 });
 
 async function requireActiveSession(req: Request, res: Response, next: NextFunction) {

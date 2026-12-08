@@ -1124,7 +1124,18 @@ test('personal grants and revocations apply to the next request for exactly one 
   };
   const guest = await landing();
   assert.match(guest, /\/account\/register/);
-  assert.match(guest, /\/account\/login/);
+  const loginUrl = guest.match(/href="([^"]*\/account\/login[^"]*)"/)?.[1];
+  assert.ok(loginUrl);
+  const login = await request(loginUrl);
+  assert.equal(login.status, 200);
+  const loginForm = await login.text();
+  assert.equal((await session(cookie)).user.email, email);
+  const signedInHome = await landing(options);
+  assert.deepEqual({
+    returnsToHome: loginForm.includes('data-next="/"'),
+    offersProfile: /href="[^"]*\/account\/profile"/.test(signedInHome),
+    offersGuestLinks: /\/account\/(login|register)/.test(signedInHome),
+  }, { returnsToHome: true, offersProfile: true, offersGuestLinks: false });
   assert.match(guest, /\/pygeoapi\/features\/collections\/places/);
   assert.doesNotMatch(guest, /registered-places|private-places|other-private/);
   const schemaUrl = `${gateway}/pygeoapi/features/openapi?f=json`;
@@ -1180,6 +1191,11 @@ test('personal grants and revocations apply to the next request for exactly one 
     assert.equal(metadata.status, 200);
     assert.doesNotMatch(await metadata.text(), /private-places|Closed places/);
   }
+  assert.equal((await auth('sign-out', {}, cookie)).status, 200);
+  assert.equal(await session(cookie), null);
+  const signedOutHome = await landing(options);
+  assert.match(signedOutHome, /\/account\/login/);
+  assert.doesNotMatch(signedOutHome, /\/account\/profile|registered-places/);
 });
 
 test('a confirmed administrator can read all modes and an ordinary account lacks private access', async () => {
