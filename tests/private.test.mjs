@@ -769,7 +769,7 @@ test('anonymous MCP hides a configured private publication from the catalog and 
       name: 'list_publications', arguments: { query: 'private-places' },
     });
     assert.deepEqual(empty.structuredContent, {
-      publications: [], sign_in_hint: catalog.structuredContent.sign_in_hint,
+      publications: [], protocol_roots: [], sign_in_hint: catalog.structuredContent.sign_in_hint,
     });
     assert.deepEqual(empty.content[1], invitation);
     const read = (publication_id) => mcp('tools/call', {
@@ -1715,10 +1715,13 @@ test('the MCP catalog continues filtered pages against the current deployment on
     const modern = connectModernMcp(gateway);
     const first = (await list(legacy, filters)).structuredContent;
     assert.deepEqual(pageIds(first), ids.slice(0, 20));
+    const root = { protocol_root: gateway + '/pygeoapi/features', openapi_url: gateway + '/pygeoapi/features/openapi?f=json' };
+    assert.deepEqual(first.protocol_roots, [root]);
     assert.equal(typeof first.next_cursor, 'string');
     assert.deepEqual((await list(modern, filters)).structuredContent, first);
     const final = (await list(modern, { cursor: first.next_cursor })).structuredContent;
     assert.deepEqual(pageIds(final), [ids[20]]);
+    assert.deepEqual(final.protocol_roots, [root]);
     assert.equal(final.next_cursor, undefined);
     const small = (await list(legacy, { ...filters, limit: 1 })).structuredContent;
     assert.deepEqual(pageIds(small), [ids[0]]);

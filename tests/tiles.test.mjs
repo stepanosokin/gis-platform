@@ -613,6 +613,23 @@ test('one pygeoapi serves nested Features, Maps and Tiles with separate catalogs
   const martinRoot = '/martin/mvt';
   const dggsRoot = '/pydggsapi/dggs';
   const tilePath = `${tilesRoot}/collections/observations/tiles/${matrixSet}`;
+  const oauth = await startMcpAuthorization(gateway + '/mcp', 'http://127.0.0.1:8765/callback');
+  const consent = new URL(oauth.authorizationUrl);
+  consent.searchParams.set('decision', 'allow');
+  const approved = await fetch(new URL(consent.pathname, gateway), {
+    method: 'POST', body: consent.searchParams, redirect: 'manual',
+    headers: { Cookie: cookie, Origin: gateway, Connection: 'close' },
+  });
+  assert.equal(approved.status, 303);
+  const { access_token } = await oauth.exchange(approved.headers.get('location'));
+  const mcp = connectModernMcp(gateway, { Authorization: `Bearer ${access_token}` });
+  const { structuredContent: described } = await mcp('tools/call', {
+    name: 'describe_publication', arguments: { publication_id: 'direct' },
+  });
+  assert.equal(described.protocol_root, gateway + martinRoot);
+  assert.equal(described.openapi_url, `${gateway}${martinRoot}/openapi?f=json`);
+  const martinSpec = await (await request(described.openapi_url, 200, bearer)).json();
+  assert.ok(martinSpec.paths['/direct/{z}/{x}/{y}'].get);
   const paths = [
     ['places', '/features/collections/places', `${featuresRoot}/collections/places`],
     ['terrain', '/maps/collections/terrain', `${mapsRoot}/collections/terrain`],

@@ -83,10 +83,14 @@ test('the MCP catalog searches and filters public publications through the gatew
   assert.deepEqual(publicCatalog.structuredContent, { publications: [{
     id: 'places', title: 'Example places', protocol: 'features', provider: 'file-features',
     url: `${gateway}/pygeoapi/features/collections/places`,
+    protocol_root: `${gateway}/pygeoapi/features`,
+  }], protocol_roots: [{
+    protocol_root: `${gateway}/pygeoapi/features`,
+    openapi_url: `${gateway}/pygeoapi/features/openapi?f=json`,
   }] });
   assert.deepEqual(publicCatalog.content, [{ type: 'text', text: JSON.stringify(publicCatalog.structuredContent) }]);
   for (const args of [{ query: 'elsewhere' }, { protocol: 'maps' }, { provider: 'other' }, { operation: 'get_map' }]) {
-    assert.deepEqual((await list(args)).structuredContent, { publications: [] });
+    assert.deepEqual((await list(args)).structuredContent, { publications: [], protocol_roots: [] });
   }
 });
 
@@ -98,6 +102,8 @@ test('both MCP versions describe the same public publication and applicable tool
   assert.deepEqual(described, {
     id: 'places', title: 'Example places', protocol: 'features', provider: 'file-features',
     url: `${gateway}/pygeoapi/features/collections/places`,
+    protocol_root: `${gateway}/pygeoapi/features`,
+    openapi_url: `${gateway}/pygeoapi/features/openapi?f=json`,
     description: 'Three point features for the local publication example.',
     protocol_metadata: {
       bbox: [37, 55, 40, 58],
@@ -108,6 +114,12 @@ test('both MCP versions describe the same public publication and applicable tool
     tools: ['get_feature', 'query_features'],
   });
   assert.deepEqual((await modern('tools/call', args)).structuredContent, described);
+  const specification = await fetch(described.openapi_url);
+  assert.equal(specification.status, 200);
+  assert.ok((await specification.json()).paths['/collections/places/items']?.get);
+  const objects = await fetch(`${described.url}/items?f=json&limit=1`);
+  assert.equal(objects.status, 200);
+  assert.equal((await objects.json()).features.length, 1);
 });
 
 test('MCP 2026-07-28 discovers both supported revisions through the public gateway', async () => {

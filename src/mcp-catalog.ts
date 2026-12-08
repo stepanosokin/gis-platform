@@ -40,7 +40,15 @@ const filters = z.strictObject({
 const cursorState = z.strictObject({ after: z.string().min(1), filters });
 
 function catalogEntry({ id, title, protocol, provider, url }: McpConfiguration['publications'][number]) {
-  return { id, title, protocol, provider, url };
+  const root = new URL(url);
+  root.pathname = root.pathname.replace(protocol === 'mvt' ? /\/[^/]+$/ : /\/collections\/[^/]+$/, '');
+  return { id, title, protocol, provider, url, protocol_root: root.href };
+}
+
+function openApiUrl({ protocol, protocol_root }: ReturnType<typeof catalogEntry>) {
+  // The legacy, unprefixed Martin route exposes TileJSON and tiles without protocol metadata.
+  if (protocol === 'mvt' && new URL(protocol_root).pathname === '/mvt') return null;
+  return `${protocol_root}/openapi?f=json`;
 }
 
 function toolResult(result: Record<string, unknown>, invitation?: string) {
@@ -94,6 +102,8 @@ export function registerCatalogTools(server: McpServer, publications: McpConfigu
     const { query, protocol, provider, operation, limit = 20 } = state.filters;
     const title = query?.toLowerCase();
     const page: ReturnType<typeof catalogEntry>[] = [];
+    const protocolRoots = new Map<string, string | null>();
+    let nextCursor: string | undefined;
     for (const publication of publications) {
       if (publication.id <= state.after ||
           (title !== undefined && !publication.title.toLowerCase().includes(title)) ||
@@ -101,13 +111,20 @@ export function registerCatalogTools(server: McpServer, publications: McpConfigu
           (provider !== undefined && publication.provider !== provider) ||
           (operation !== undefined && !toolsFor(publication, reading).includes(operation))) continue;
       if (page.length === limit) {
-        const next_cursor = Buffer.from(JSON.stringify({ after: page[limit - 1]!.id, filters: state.filters }))
+        nextCursor = Buffer.from(JSON.stringify({ after: page[limit - 1]!.id, filters: state.filters }))
           .toString('base64url');
-        return toolResult({ ...signInHint, publications: page, next_cursor }, invitation);
+        break;
       }
-      page.push(catalogEntry(publication));
+      const entry = catalogEntry(publication);
+      page.push(entry);
+      if (!protocolRoots.has(entry.protocol_root)) protocolRoots.set(entry.protocol_root, openApiUrl(entry));
     }
-    return toolResult({ ...signInHint, publications: page }, invitation);
+    return toolResult({
+      ...signInHint,
+      publications: page,
+      protocol_roots: Array.from(protocolRoots, ([protocol_root, openapi_url]) => ({ protocol_root, openapi_url })),
+      ...(nextCursor && { next_cursor: nextCursor }),
+    }, invitation);
   });
   server.registerTool('describe_publication', {
     description: 'Получить описание, метаданные протокола и имена применимых инструментов MCP.',
@@ -116,8 +133,9 @@ export function registerCatalogTools(server: McpServer, publications: McpConfigu
   }, async ({ publication_id }, { mcpReq: { signal } }) => {
     const publication = publications.find(({ id }) => id === publication_id);
     if (!publication) throw new Error('Публикация не найдена');
+    const entry = catalogEntry(publication);
     return toolResult({
-      ...catalogEntry(publication), description: publication.description,
+      ...entry, description: publication.description, openapi_url: openApiUrl(entry),
       protocol_metadata: publication.protocol === 'dggs' && reading.dggsRead
         ? await describeDggs(publication, signal, confirmation) : publication.protocol_metadata,
       tools: toolsFor(publication, reading),

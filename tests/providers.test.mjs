@@ -313,12 +313,22 @@ test('explicit provider prefixes isolate publications moved from the built-in in
   const plan = await applyConfig(config);
   const mcp = await connectMcp(gateway);
   const list = (args) => mcp('tools/call', { name: 'list_publications', arguments: args });
-  const { publications } = (await list({ protocol: 'features' })).structuredContent;
+  const { publications, protocol_roots } = (await list({ protocol: 'features' })).structuredContent;
   assert.deepEqual(publications.map(({ id, provider, url }) => [id, provider, url]), [
     ['archive-places', 'provider-pygeoapi-archive', gateway + '/provider-pygeoapi-archive/features/collections/archive-places'],
     ['other-places', legacy.provider, gateway + builtInFeatures + '/collections/other-places'],
     ['places', 'provider-pygeoapi', gateway + '/combined/features/collections/places'],
   ]);
+  const roots = ['/provider-pygeoapi-archive/features', builtInFeatures, '/combined/features'].map((root) => ({
+    protocol_root: gateway + root,
+    openapi_url: gateway + root + '/openapi?f=json',
+  }));
+  assert.deepEqual(publications.map(({ protocol_root }) => protocol_root), roots.map(({ protocol_root }) => protocol_root));
+  assert.deepEqual(protocol_roots, roots);
+  const first = (await list({ protocol: 'features', limit: 1 })).structuredContent;
+  assert.deepEqual(first.protocol_roots, [roots[0]]);
+  const second = (await list({ cursor: first.next_cursor })).structuredContent;
+  assert.deepEqual(second.protocol_roots, [roots[1]]);
   assert.deepEqual((await list({ provider: 'provider-pygeoapi' })).structuredContent.publications, [publications[2]]);
   const moved = plan.publications.find(({ publicationId }) => publicationId === 'places');
   assert.equal(moved.previousUrl, gateway + builtInFeatures + '/collections/places');
