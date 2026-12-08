@@ -293,6 +293,8 @@ async function runAccessTests(suite = 'access', { qgis = false, desktopOnly = fa
   const config = readFileSync(join(root, 'examples/features.yaml'), 'utf8').replace(/\r\n/g, '\n');
   const entryStart = config.indexOf('  places:');
   const publicPublication = config.slice(entryStart);
+  const publicFeatures = suite === 'private'
+    ? publicPublication.replace('    extent:', '    crs: [EPSG:4326]\n    extent:') : publicPublication;
   const registered = publicPublication.replace('  places:', '  registered-places:')
     .replace('access: public', 'access: registered').replace('title: Example places', 'title: Registered example');
   const platform = config.slice(0, entryStart).replace('  port: 8080\n', standardPorts ? '' : `  port: ${port}\n` +
@@ -300,7 +302,7 @@ async function runAccessTests(suite = 'access', { qgis = false, desktopOnly = fa
   const closed = suite === 'private' || backup ? ['private-places', 'other-private'].map((id) => publicPublication
     .replace('  places:', `  ${id}:`).replace('access: public', 'access: private')
     .replace('title: Example places', `title: ${id === 'private-places' ? 'Closed places' : 'Other closed places'}`)).join('') : '';
-  writeFileSync(file, `${platform}${registered}${publicPublication}${closed}\nauth:\n  mode: development\n  secret_file: auth-secret\n  postgres_password_file: postgres-password\n  mailpit_port: ${mailPort}\n`);
+  writeFileSync(file, `${platform}${registered}${publicFeatures}${closed}\nauth:\n  mode: development\n  secret_file: auth-secret\n  postgres_password_file: postgres-password\n  mailpit_port: ${mailPort}\n`);
   const adminPort = closed ? await freePort() : undefined;
   if (adminPort) {
     makeAdminCertificates();

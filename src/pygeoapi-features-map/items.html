@@ -1,0 +1,10 @@
+{% extends "gis_upstream_feature_items.html" %}
+{% from "gis_features_map_assets.html" import map_head with context %}
+{% block extrahead %}{% if data.features %}{{ map_head(true) }}{% endif %}{% endblock %}
+{% block extrafoot %}
+{% if data.features %}
+<script type="application/json" id="gis-features-map-data">
+{{ data.gis_features_map | tojson }}
+</script>
+{% endif %}
+{% endblock %}

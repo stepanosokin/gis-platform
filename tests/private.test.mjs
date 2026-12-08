@@ -11,6 +11,7 @@ import { setTimeout } from 'node:timers/promises';
 import express from 'express';
 import { parse, stringify } from 'yaml';
 import { auth, cookieFrom, emailLink, register, request, session, signIn } from './access-client.mjs';
+import { inspectFeaturesMaps } from './features-map-browser.mjs';
 import { assertLandingOpenApi, assertLandingPublication } from './platform-landing.mjs';
 import { connectMcp, connectModernMcp, mcpInitialize, mcpRequest, mcpVersion,
   modernMcpRequest, responseMessage } from './mcp-client.mjs';
@@ -1118,7 +1119,7 @@ test('anonymous visitors receive 401 for a private publication and cannot see it
   assert.doesNotMatch(await openapi.text(), /private-places|other-private/);
 });
 
-test('personal grants and revocations apply to the next request for exactly one publication', async () => {
+test('personal grants and revocations apply to the next request for exactly one publication', async (t) => {
   const email = '-grantee@example.test';
   await register(email, password, 'Grant reader');
   const cookie = await signIn(email, password);
@@ -1186,9 +1187,52 @@ test('personal grants and revocations apply to the next request for exactly one 
   assert.match(await landing(options), /\/pygeoapi\/features\/collections\/registered-places/);
   const other = '/pygeoapi/features/collections/other-private/items/central?f=json';
   assert.equal((await request(items, options)).status, 403);
+  const protectedMap = privateCollection + '/items/central?f=html';
+  assert.equal((await request(protectedMap)).status, 401);
+  assert.equal((await request(protectedMap, options)).status, 403);
   const grant = cli(['access', 'grant', 'private-places', '--email', '-GRANTEE@EXAMPLE.TEST']);
   assert.ok(grant.userId);
   assert.equal(grant.publicationId, 'private-places');
+  const publicCollection = '/pygeoapi/features/collections/places';
+  const marker = '.leaflet-marker-pane img.leaflet-marker-icon';
+  const mapPaths = [publicCollection + '?f=html', publicCollection + '/items?f=html&limit=1',
+    publicCollection + '/items/central?f=html', protectedMap];
+  for (const path of mapPaths) {
+    const page = await request(path, path === protectedMap ? options : undefined);
+    assert.equal(page.status, 200, path);
+    assert.match(page.headers.get('content-type'), /^text\/html/, path);
+    assert.equal(page.headers.get('referrer-policy'), 'strict-origin-when-cross-origin', path);
+    const scripts = page.headers.get('content-security-policy').split(';')[0].split(' ');
+    assert.equal(scripts.shift(), 'script-src');
+    assert.match(scripts.shift(), /^'sha256-[^']+'$/, path);
+    assert.deepEqual(scripts, ['leaflet.js', 'leaflet.markercluster.js', 'map.js']
+      .map((file) => `${gateway}/pygeoapi/features/static/gis-features-map/${file}`), path);
+    const html = await page.text();
+    assert.match(html, /type="application\/json" id="gis-features-map-data"/, path);
+    assert.doesNotMatch(html, /<script[^>]+(?:unpkg.com\/leaflet|unsafe-inline)/, path);
+  }
+  for (const path of ['/pygeoapi', '/pygeoapi/features?f=html', publicCollection + '/items?f=json', schemaUrl]) {
+    const page = await request(path);
+    assert.equal(page.status, 200, path);
+    assert.ok(!page.headers.get('content-security-policy')?.includes('/static/gis-features-map/'), path);
+    await page.body?.cancel();
+  }
+  await t.test('Leaflet renders public and authorized geometry through the gateway', {
+    skip: !process.env.GIS_TEST_CHROME && 'Set GIS_TEST_CHROME to check native Features maps.',
+  }, async () => {
+    const epsg4326 = new URLSearchParams({ crs: 'http://www.opengis.net/def/crs/EPSG/0/4326' });
+    // At zoom 15, the tile containing the fixture point at 37.62E, 55.75N.
+    const centralTile = '/15/19808/10244.png';
+    await inspectFeaturesMaps({ gateway, results: join(dirname(process.env.GIS_TEST_CONFIG), 'features-maps'), pages: [
+      { path: publicCollection + '?f=html', shape: '.leaflet-overlay-pane path' },
+      { path: publicCollection + '/items?limit=1', shape: marker },
+      { path: publicCollection + '/items/central', shape: marker },
+      { path: publicCollection + '/items/central?crs=', shape: marker, expectedTile: centralTile },
+      { path: publicCollection + '/items/central?' + epsg4326, shape: marker, expectedTile: centralTile },
+      { path: '/pygeoapi/features/collections/registered-places/items?limit=1', shape: marker, cookie },
+      { path: privateCollection + '/items/central', shape: marker, cookie },
+    ] });
+  });
   const personalized = await landing(options);
   const collectionUrls = ['registered-places', 'places', 'private-places']
     .map((id) => `${gateway}/pygeoapi/features/collections/${id}`);
@@ -1230,6 +1274,7 @@ test('personal grants and revocations apply to the next request for exactly one 
 
   cli(['access', 'revoke', 'private-places', '--user-id', grant.userId]);
   assert.doesNotMatch(await landing(options), /private-places/);
+  assert.equal((await request(protectedMap, options)).status, 403);
   cli(['access', 'revoke', 'private-places', '--user-id', grant.userId], 'NO_CHANGE');
   assert.equal((await request(items, options)).status, 403);
   assert.equal((await request(next, options)).status, 403);

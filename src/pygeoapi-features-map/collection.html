@@ -1,0 +1,8 @@
+{% extends "gis_upstream_feature_collection.html" %}
+{% from "gis_features_map_assets.html" import map_head with context %}
+{% block extrahead %}{{ map_head() }}{% endblock %}
+{% block extrafoot %}
+<script type="application/json" id="gis-features-map-data">
+{{ {'bbox': data['extent']['spatial']['bbox'][0]} | tojson }}
+</script>
+{% endblock %}

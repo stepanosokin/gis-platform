@@ -1,0 +1,11 @@
+{% macro map_head(cluster=false) %}
+{% set assets = config['server']['url'] ~ '/static/gis-features-map/' %}
+<link rel="stylesheet" href="{{ assets }}leaflet.css">
+<script defer src="{{ assets }}leaflet.js"></script>
+{% if cluster %}
+<link rel="stylesheet" href="{{ assets }}MarkerCluster.css">
+<link rel="stylesheet" href="{{ assets }}MarkerCluster.Default.css">
+<script defer src="{{ assets }}leaflet.markercluster.js"></script>
+{% endif %}
+<script defer src="{{ assets }}map.js"></script>
+{% endmacro %}

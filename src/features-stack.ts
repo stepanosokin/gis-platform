@@ -167,11 +167,32 @@ export function providerConfigurationChanged(candidate: FeaturesConfig, previous
 
 const pygeoapiProfileCacheRevision = 29;
 const pygeoapiNavigationRevision = 32;
+const pygeoapiFeaturesMapRevision = 35;
+const featuresMapAssetPath = 'static/gis-features-map/';
+const featuresMapScripts = ['leaflet.js', 'leaflet.markercluster.js', 'map.js'];
+
+async function copyFeaturesMap(directory: string) {
+  const mapDirectory = join(directory, 'pygeoapi-features-map');
+  const assets = join(mapDirectory, 'static');
+  await mkdir(join(assets, 'images'), { recursive: true });
+  const leaflet = ['leaflet.js', 'leaflet.css', 'images/marker-icon.png', 'images/marker-icon-2x.png', 'images/marker-shadow.png'];
+  const cluster = ['leaflet.markercluster.js', 'MarkerCluster.css', 'MarkerCluster.Default.css'];
+  await Promise.all([
+    ...['assets.html', 'collection.html', 'items.html', 'item.html'].map((file) =>
+      copyFile(composeFile(`src/pygeoapi-features-map/${file}`), join(mapDirectory, file))),
+    copyFile(composeFile('src/pygeoapi-features-map/map.js'), join(assets, 'map.js')),
+    ...leaflet.map((file) => copyFile(composeFile(`node_modules/leaflet/dist/${file}`), join(assets, file))),
+    ...cluster.map((file) => copyFile(composeFile(`node_modules/leaflet.markercluster/dist/${file}`), join(assets, file))),
+    copyFile(composeFile('node_modules/leaflet/LICENSE'), join(assets, 'leaflet-LICENSE')),
+    copyFile(composeFile('node_modules/leaflet.markercluster/MIT-LICENCE.txt'), join(assets, 'leaflet.markercluster-LICENSE')),
+  ]);
+}
 
 export function needsPygeoapiProfileRefresh(config: FeaturesConfig, id: string, previousGatewayRevision?: number) {
   const provider = config.providers?.[id];
   if (provider?.type !== 'pygeoapi' || !provider.api?.protocols) return false;
-  const requiredRevision = id === builtInProviderId(config) ? pygeoapiNavigationRevision : pygeoapiProfileCacheRevision;
+  const builtInRevision = providerProtocols(provider).includes('features') ? pygeoapiFeaturesMapRevision : pygeoapiNavigationRevision;
+  const requiredRevision = id === builtInProviderId(config) ? builtInRevision : pygeoapiProfileCacheRevision;
   return (previousGatewayRevision ?? 0) < requiredRevision;
 }
 
@@ -614,6 +635,21 @@ function managedGatewayRoutes(config: FeaturesConfig,
       const providerEntries = entries.filter(([, entry]) => entry.provider === id);
       const instance = config.providers?.[id];
       const providerHtmlPolicy = id === navigationProvider ? navigationHtmlPolicy : htmlPolicy;
+      const featureMapHeaders = id === navigationProvider && protocol === 'features' ? `
+			@featuresMapPage {
+				path_regexp ^${root}/collections/[^/]+(?:/items(?:/.+)?)?$
+			}
+			header @featuresMapPage {
+				Content-Security-Policy "script-src ${config.auth ? `${navigationScriptSource} ` : ''}${
+          featuresMapScripts.map((file) => new URL(`${root}/${featuresMapAssetPath}${file}`, config.publicUrl).href).join(' ')
+        }; connect-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+				Referrer-Policy strict-origin-when-cross-origin
+				match {
+					status 200
+					header Content-Type text/html*
+				}
+			}
+			` : '';
       const api = instance?.api;
       const maps = protocol === 'maps';
       const mapPath = `${root}/collections/*/map`;
@@ -655,7 +691,7 @@ function managedGatewayRoutes(config: FeaturesConfig,
 				}
 			}
 			`).join('') : '';
-      const proxy = (postgis = false, swagger = false) => `${mapRequest}${tileAccept}${dggs && !swagger ? dggsRequest(root) : ''}${postgis ? tileJsonChecks : ''}
+      const proxy = (postgis = false, swagger = false) => `${featureMapHeaders}${mapRequest}${tileAccept}${dggs && !swagger ? dggsRequest(root) : ''}${postgis ? tileJsonChecks : ''}
 			${dggs ? '' : `uri strip_prefix ${root}`}
 			${tiles ? 'uri replace /tileMatrixSets /TileMatrixSets' : ''}
 			${!dggs && (base || mvt) ? `rewrite * ${base}{http.request.uri.path}${mvt ? '?' : ''}` : ''}
@@ -1109,6 +1145,7 @@ async function writeProviderCompose(config: FeaturesConfig, directory: string,
       const base = await readFile(new URL('../src/gis_pygeoapi_base.html', import.meta.url), 'utf8');
       await writeFile(join(native, 'gis_pygeoapi_base.html'), base.replace('@@GIS_PLATFORM_NAVIGATION_SCRIPT@@',
         config.auth ? `<script>${navigationScript}</script>` : ''));
+      if (protocols.includes('features')) await copyFeaturesMap(native);
     }
     const profiles = nested ? Object.fromEntries(protocols.map((protocol) => [protocol, {
       url: new URL(providerRoot(config, id, protocol), config.publicUrl).href,
