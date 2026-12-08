@@ -7,6 +7,7 @@ import { mcpAuthorizationMetadata, mcpAuthorizePath, mcpBearerToken, mcpIdentity
 import { createMcpClientMetadata, isMcpClientId } from './mcp-client-metadata.js';
 import { issueMcpCode, mcpSecretHash, readMcpToken, redeemMcpCode, revokeMcpGrant, rotateMcpTokens } from './mcp-oauth-store.js';
 import { escapeHtml } from './platform-landing.js';
+import { prototypeExchangePath, prototypeGrant, type publicationPrototype } from './mcp-publication-prototype.js';
 
 const field = (value: unknown) => typeof value === 'string' ? value : '';
 
@@ -41,6 +42,7 @@ interface AuthorizationSettings {
   registrationEnabled: boolean;
   revocation: boolean;
   featuresRoot?: string;
+  prototype?: ReturnType<typeof publicationPrototype>;
   readSession(req: Request): Promise<{ userId: string; sessionId: string } | undefined>;
   readablePublications(userId: string): Promise<string[]>;
 }
@@ -113,6 +115,7 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
       res.set('Referrer-Policy', 'same-origin');
       return res.send(mcpPage('Authorize GIS Platform MCP',
         `<p>Your MCP client can read publications available to your account.</p>
+${settings.prototype ? '<p>You also authorize this client to obtain a short-lived token for reading publications through the HTTP API on this test server.</p>' : ''}
 <form method="post" action="${mcpAuthorizePath}">${fields}
 <button name="decision" value="allow">Authorize</button><button name="decision" value="deny">Deny</button></form>`));
     }
@@ -129,6 +132,12 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
     const input = req.body;
     const error = (name: string) => res.status(400).json({ error: name });
     if (!req.is('application/x-www-form-urlencoded')) return error('invalid_request');
+    if (settings.prototype && input?.grant_type === prototypeGrant) {
+      const token = await settings.prototype.redeem(field(input.code), field(input.code_verifier),
+        field(input.client_id), field(input.resource));
+      if (!token) return error('invalid_grant');
+      return res.set('Cache-Control', 'no-store').set('Pragma', 'no-cache').json(token);
+    }
     if (input?.grant_type !== 'authorization_code' && input?.grant_type !== 'refresh_token') {
       return error('unsupported_grant_type');
     }
@@ -140,7 +149,15 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
       ? await refresh(input.refresh_token, clientId)
       : await exchange(input, clientId);
     if (!pair) return error('invalid_grant');
+    if (input.grant_type === 'authorization_code') await settings.prototype?.recordConsent(pair.access_token);
     res.set('Pragma', 'no-cache').json({ ...pair, scope: mcpReadScope });
+  });
+
+  if (settings.prototype) app.post(prototypeExchangePath, express.json({ limit: '1kb' }), async (req, res) => {
+    const token = mcpBearerToken(req.get('Authorization'));
+    const offer = token && await settings.prototype!.begin(token, field(req.body?.challenge));
+    if (!offer) return res.sendStatus(401);
+    res.set('Cache-Control', 'no-store').json(offer);
   });
 
   async function refresh(token: unknown, clientId: string) {

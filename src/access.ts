@@ -25,6 +25,7 @@ import { authorizePersonalToken, listPersonalTokens, preparePersonalTokens, publ
 import { mcpIdentityHeader } from './mcp-auth-contract.js';
 import { mcpIdentityUser, mountMcpAuthorization } from './mcp-oauth.js';
 import { prepareMcpAuthorization } from './mcp-oauth-store.js';
+import { publicationPrototype, prototypeTokenPrefix } from './mcp-publication-prototype.js';
 import { mountWebMapAccess, webMapTokenUser } from './web-map-access.js';
 import { isWebMapToken, prepareWebMapGrants } from './web-map-grants.js';
 import type { WebMapPublication } from './web-map-contract.js';
@@ -192,10 +193,12 @@ if (settings.webMapPublications) mountWebMapAccess(app, pool, {
   reader: (userId) => readPublicationReader(pool, userId, administratorEmails),
 });
 
+const prototype = settings.mcpResource && !settings.production && new URL(settings.origin).hostname === 'localhost'
+  ? publicationPrototype(pool, settings.mcpResource) : undefined;
 if (settings.mcpResource) {
   mountMcpAuthorization(app, pool, {
     resource: settings.mcpResource, secret: authSecret, registrationEnabled, featuresRoot: settings.featuresRoot,
-    revocation: settings.mcpRevocation === true,
+    revocation: settings.mcpRevocation === true, prototype,
     readSession: signInSession,
     readablePublications: async (userId) => {
       const reader = await readPublicationReader(pool, userId, administratorEmails);
@@ -214,6 +217,12 @@ async function readPublicationIdentity(req: Request, publication?: readonly [str
   }
   const secret = publicationBearer(req);
   if (secret !== undefined) {
+    if (prototype && secret?.startsWith(prototypeTokenPrefix)) {
+      const userId = await prototype.readUser(secret);
+      if (!userId) return null;
+      const reader = await readPublicationReader(pool, userId, administratorEmails);
+      return reader?.emailVerified ? { reader, userId, tokenId: undefined } : null;
+    }
     if (secret && isWebMapToken(secret)) {
       if (!publication || !webMapPublications.has(publication[0])) return null;
       const userId = await webMapTokenUser(pool, settings.origin, secret, publication[0]);

@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { mcpLoginTool } from './mcp-auth-contract.js';
+import { prototypeExchangePath } from './mcp-publication-prototype.js';
 
 const recoveryInstructions =
   'После отмены входа или отказа в разрешении оболочки сообщи, на каком шаге остановился вход, и продолжи публичное чтение. ' +
@@ -47,13 +48,28 @@ export function signInCatalogGuidance(resource: URL, loginToolAvailable: boolean
   return [addresses, ...(loginToolAvailable ? [requestPrompt] : []), signInInstructions(resource)].join(' ');
 }
 
-export function registerMcpSignIn(server: McpServer, resource: URL, signedIn: boolean) {
+export function registerMcpSignIn(server: McpServer, resource: URL, mcpToken?: string) {
+  const signedIn = mcpToken !== undefined;
+  const localPrototype = resource.hostname === 'localhost';
   server.registerTool(mcpLoginTool, {
     description: 'Проверить, нужен ли штатный вход в GIS Platform для текущего MCP-подключения. ' +
       'Вызывай после явного согласия пользователя на вход.',
     annotations: { readOnlyHint: true },
-    inputSchema: z.strictObject({}),
-  }, () => {
+    inputSchema: z.strictObject({ challenge: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional() }),
+  }, async ({ challenge }) => {
+    if (challenge && mcpToken && localPrototype) {
+      const response = await fetch(new URL(prototypeExchangePath, 'http://access:3000'), {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(3000),
+        headers: { Authorization: `Bearer ${mcpToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ challenge }),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error('Publication API consent is required on the local prototype.');
+      }
+      const offer = await response.json();
+      return { structuredContent: offer, content: [{ type: 'text', text: JSON.stringify(offer) }] };
+    }
     const result = { status: signedIn ? 'signed_in' : 'sign_in_required', resource: resource.href, issuer: resource.origin };
     const text = signedIn
       ? 'Клиент уже авторизован. Повтори исходный запрос с теми же параметрами.'

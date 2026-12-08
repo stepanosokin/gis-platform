@@ -66,7 +66,7 @@ const handler = createMcpHandler(async ({ era, authInfo, requestInfo }) => {
     catalogLoginGuidance: settings.resource && !authInfo ? codexCliLoginGuidance(settings.resource) : undefined,
     registrationUrl,
   });
-  if (signIn) registerMcpSignIn(server, signIn, authInfo !== undefined);
+  if (signIn) registerMcpSignIn(server, signIn, authInfo?.token);
   const webMaps = webMapTemplatePublications(settings, visible);
   if (webMaps.length) registerWebMapTemplate(server, webMaps, settings.origin);
   if (featureResourceAuthority) registerFeatureResources(server, features, featureResourceAuthority, confirmation);

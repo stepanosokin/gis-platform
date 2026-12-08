@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { readFile, rename, writeFile } from 'node:fs/promises';
+import { access, readFile, rename, writeFile } from 'node:fs/promises';
 import { createServer, get } from 'node:http';
 import { dirname, join } from 'node:path';
 import { json } from 'node:stream/consumers';
@@ -70,6 +70,65 @@ async function mcpConsent(cookie) {
   assert.equal(accepted.status, 303);
   return flow.exchange(accepted.headers.get('Location'));
 }
+
+test('prototype exchanges consent for a separate publication API token once', async () => {
+  const email = 'prototype-reader@example.test';
+  const { access_token: mcpToken } = await mcpGrant(email);
+  cli(['access', 'grant', 'private-places', '--email', email]);
+  const mcp = connectModernMcp(gateway, bearer(mcpToken).headers);
+  const verifier = randomBytes(32).toString('base64url');
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  const result = await mcp('tools/call', { name: 'request_login', arguments: { challenge } });
+  const offer = result.structuredContent;
+  assert.equal(offer.status, 'publication_exchange_ready');
+  assert.equal(offer.resource, `${gateway}/publication-api`);
+  assert.equal(offer.token_endpoint, `${gateway}/api/auth/oauth/token`);
+  assert.ok(!JSON.stringify(result).includes(mcpToken));
+  assert.ok(!JSON.stringify(result).includes(verifier));
+  const exchange = (overrides = {}) => request('/api/auth/oauth/token', {
+    method: 'POST', body: new URLSearchParams({
+      grant_type: 'urn:gis:prototype:publication-exchange',
+      code: offer.code, code_verifier: verifier, client_id: offer.client_id, resource: offer.resource, ...overrides,
+    }),
+  });
+  for (const overrides of [
+    { resource: `${gateway}/mcp` },
+    { client_id: 'different-client' },
+    { code_verifier: randomBytes(32).toString('base64url') },
+  ]) assert.equal((await exchange(overrides)).status, 400);
+  const redeemed = await exchange();
+  assert.equal(redeemed.status, 200);
+  const { access_token: apiToken } = await redeemed.json();
+  assert.ok(typeof apiToken === 'string' && apiToken !== mcpToken, 'expected a distinct API token');
+  assert.equal((await exchange()).status, 400);
+  assert.equal((await request(items, bearer(mcpToken))).status, 401);
+  const schema = await (await request('/pygeoapi/features/openapi?f=json', bearer(apiToken))).json();
+  assert.ok(Object.keys(schema.paths).some((path) => path.startsWith(privateCollection.replace('/pygeoapi/features', ''))));
+  assert.equal((await (await request(items, bearer(apiToken))).json()).id, 'central');
+  assert.equal((await modernMcpRequest(gateway, 'tools/list', bearer(apiToken))).status, 401);
+  assert.ok((await mcp('tools/list')).tools.some(({ name }) => name === 'request_login'));
+  cli(['access', 'revoke', 'private-places', '--email', email]);
+  assert.equal((await request(items, bearer(apiToken))).status, 403);
+});
+
+test('prototype manual clients use a disposable closed publication', async () => {
+  if (process.env.GIS_PROTOTYPE_MANUAL !== '1') return;
+  const email = 'manual-prototype@example.test';
+  const fixturePassword = randomBytes(18).toString('base64url');
+  await register(email, fixturePassword);
+  cli(['access', 'grant', 'private-places', '--email', email]);
+  const directory = process.env.GIS_TEST_RESULTS;
+  await writeFile(join(directory, 'prototype-ready.json'), JSON.stringify({
+    mcp: `${gateway}/mcp`, email, password: fixturePassword,
+    openapi: gateway + '/pygeoapi/features/openapi?f=json', object: gateway + items,
+  }, null, 2), { mode: 0o600 });
+  const done = join(directory, 'prototype-finished');
+  const deadline = Date.now() + 30 * 60_000;
+  while (Date.now() < deadline) {
+    if (await access(done).then(() => true, () => false)) return;
+    await setTimeout(1000);
+  }
+});
 
 test('shared MCP Feature links use the recipient’s permissions on each request', async () => {
   const publication = 'private-places';
