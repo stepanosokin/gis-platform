@@ -2,7 +2,7 @@
 
 Issues and specs live in GitHub Issues for `stepanosokin/gis-platform`.
 Use the `gh` CLI from this repository; infer the repo from `git remote -v`.
-If the sandbox proxy blocks a `gh` read, use the GitHub connector. If a write is blocked by the proxy or the connector returns `403 Resource not accessible by integration`, retry with local `gh` using sandbox network permission.
+If the sandbox proxy blocks a `gh` read, use the GitHub connector. If a write is blocked by the proxy or the connector returns `403 Resource not accessible by integration`, use local `gh` with sandbox network permission. Use that route directly for subsequent writes to the same repository while the connector permissions remain the same.
 
 ## Conventions
 
