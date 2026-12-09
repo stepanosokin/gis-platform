@@ -42,13 +42,14 @@ const handler = createMcpHandler(async ({ era, authInfo }) => {
     ...(settings.resource && { instructions: signIn ? `${instructions} ${signInRequestPrompt}` : instructions }),
   });
   registerCatalogTools(server, visible, {
+    supportsSignIn: !!signIn,
     signInGuidance: settings.resource && !authInfo ? signInCatalogGuidance(settings.resource, !!signIn) : undefined,
     catalogLoginGuidance: settings.resource && !authInfo ? codexCliLoginGuidance(settings.resource) : undefined,
     registrationUrl,
   });
   if (signIn) registerMcpSignIn(server, signIn, authInfo?.token);
   const webMaps = webMapTemplatePublications(settings, visible);
-  if (webMaps.length) registerWebMapTemplate(server, webMaps, settings.origin);
+  if (webMaps.length) registerWebMapTemplate(server, webMaps, settings.origin, !!signIn);
   return server;
 }, { maxSubscriptions: maxToolStreams, bus: {
   // Confirmed deployments are the event source. The SDK stamps subscription IDs and filters events.
@@ -115,6 +116,12 @@ const handleMcp = toNodeHandler({
     const route = () => audienceContext.run(audience, () => handler.fetch(request, options));
     const response = await (request.headers.get('Mcp-Method') === 'subscriptions/listen'
       ? withToolStream(request.signal, route) : route());
+    if (settings.resource && !audience.authInfo && response.status === 403 && response.headers.has('WWW-Authenticate')) {
+      await response.body?.cancel();
+      return bearerAuthChallengeResponse(new OAuthError(OAuthErrorCode.InvalidToken, 'Sign in to GIS Platform to continue'), {
+        resourceMetadataUrl: resourceMetadata(settings), requiredScopes: [mcpReadScope],
+      });
+    }
     const discovery = response.status === 200 && request.headers.get('Mcp-Method') === 'server/discover';
     if (!discovery && response.status !== 400) return response;
     if (!response.headers.get('Content-Type')?.startsWith('application/json')) return response;

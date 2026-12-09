@@ -1,22 +1,30 @@
 import { z } from 'zod';
 import { mcpLocalClient } from './mcp-auth-contract.js';
+import { fetchMcpClientMetadata, mcpClientMetadataUrl } from './mcp-client-metadata-http.js';
 
 const codexMetadataUrl = 'https://chatgpt.com/oauth/codex/client.json';
-const metadataUrls = new Set([
-  codexMetadataUrl,
-  'https://opencode.ai/oauth/opencode/client.json',
-]);
 const maximumDocumentBytes = 16_384;
+const maximumCachedClients = 128;
 const loopbackPattern = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::([1-9][0-9]{0,4}))?(\/[^\s\\?#]*)$/;
 const documentSchema = z.object({
   client_id: z.string(),
   client_name: z.string().trim().min(1),
   redirect_uris: z.array(z.url()).min(1),
-  token_endpoint_auth_method: z.literal('none'),
+  token_endpoint_auth_method: z.string().optional(),
+  token_endpoint_auth_methods_supported: z.array(z.string()).min(1).optional(),
 });
 
 export function isMcpClientId(id: string) {
-  return id === mcpLocalClient || metadataUrls.has(id);
+  return id === mcpLocalClient || !!mcpClientMetadataUrl(id);
+}
+
+export function mcpCallbackKey(uri: string) {
+  if (uri.length > 1024 || /[\s\\#]/.test(uri)) return undefined;
+  const url = URL.parse(uri);
+  if (!url || url.username || url.password) return undefined;
+  if (['code', 'error', 'error_description', 'error_uri', 'iss', 'state'].some(key => url.searchParams.has(key))) return undefined;
+  if (url.protocol === 'https:' && /^https:\/\/(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::\d+)?(?:[/?]|$)/i.test(uri)) return uri;
+  return loopbackWithoutPort(uri);
 }
 
 function loopbackWithoutPort(uri: string) {
@@ -30,7 +38,12 @@ function loopbackWithoutPort(uri: string) {
 function documentedRedirects(document: unknown, clientId: string) {
   const parsed = documentSchema.parse(document);
   if (parsed.client_id !== clientId) throw new Error('MCP client metadata identity does not match.');
-  return new Set(parsed.redirect_uris.map(loopbackWithoutPort).filter(uri => uri !== undefined));
+  const preferred = parsed.token_endpoint_auth_method;
+  const methods = parsed.token_endpoint_auth_methods_supported ?? [preferred ?? 'none'];
+  if (!methods.includes('none') || (preferred !== undefined && !methods.includes(preferred))) {
+    throw new Error('The MCP client must support OAuth without client credentials.');
+  }
+  return new Set(parsed.redirect_uris.map(mcpCallbackKey).filter(uri => uri !== undefined));
 }
 
 function cacheUntil(headers: Headers) {
@@ -49,8 +62,8 @@ function cacheUntil(headers: Headers) {
 }
 
 async function readDocument(response: Response) {
-  if (!response.ok || !response.body ||
-      response.headers.get('Content-Type')?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+  const contentType = response.headers.get('Content-Type')?.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (!response.body || !/^application\/(?:json|[\w.+-]+\+json)$/.test(contentType)) {
     await response.body?.cancel();
     throw new Error('MCP client metadata is unavailable.');
   }
@@ -73,15 +86,19 @@ async function readDocument(response: Response) {
 export function createMcpClientMetadata() {
   const cache = new Map<string, { expiresAt: number; request: Promise<Set<string>> }>();
 
-  async function readRedirects(clientId: string) {
+  async function readRedirects(clientId: string, url: URL) {
     const stored = cache.get(clientId);
     if (stored && stored.expiresAt > Date.now()) return stored.request;
+    cache.delete(clientId);
+    if (cache.size >= maximumCachedClients) {
+      const completed = [...cache].find(([, entry]) => entry.expiresAt !== Infinity);
+      if (!completed) throw new Error('Too many requests for MCP client metadata.');
+      cache.delete(completed[0]);
+    }
     const entry = {
       expiresAt: Infinity,
       request: (async () => {
-        const response = await fetch(clientId, {
-          headers: { Accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(4_000),
-        });
+        const response = await fetchMcpClientMetadata(url);
         return { redirects: documentedRedirects(await readDocument(response), clientId),
           expiresAt: cacheUntil(response.headers) };
       })().then(({ redirects, expiresAt }) => {
@@ -103,13 +120,14 @@ export function createMcpClientMetadata() {
         return /^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/callback$/.test(redirect) &&
           URL.canParse(redirect) && Number(new URL(redirect).port) > 1023;
       }
-      const loopback = loopbackWithoutPort(redirect);
-      if (!loopback || !metadataUrls.has(clientId)) return false;
+      const callback = mcpCallbackKey(redirect);
+      const metadataUrl = mcpClientMetadataUrl(clientId);
+      if (!callback || !metadataUrl) return false;
       if (clientId === codexMetadataUrl) {
         const { default: document } = await import('./codex-client-metadata.json', { with: { type: 'json' } });
-        return documentedRedirects(document, clientId).has(loopback);
+        return documentedRedirects(document, clientId).has(callback);
       }
-      return (await readRedirects(clientId)).has(loopback);
+      return (await readRedirects(clientId, metadataUrl)).has(callback);
     },
   };
 }

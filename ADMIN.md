@@ -417,13 +417,34 @@ curl -fsS "${mcp_url%/mcp}/pygeoapi/features/collections/places/items/central?f=
 
 #### Вход для защищённых публикаций
 
-При включённом `auth` добавьте канонический URL `https://<адрес-развёртывания>/mcp` в Codex или OpenCode. Если подключение уже использует ручные настройки OAuth, удалите его и заново добавьте URL. Codex и OpenCode с поддержкой Client ID Metadata Documents (CIMD) сами передают свой идентификатор и выбирают порт обратного вызова. Для входа используйте `codex mcp login <имя>` или `opencode mcp auth <имя>`. Новый пользователь может открыть регистрацию в отдельной вкладке, подтвердить email и вернуться к входу. После входа пользователь подтверждает доступ клиента к своим публикациям.
+При включённом `auth` добавьте канонический URL `https://<адрес-развёртывания>/mcp` в настройках клиента. Используйте штатное действие входа или вызовите `request_login` из диалога в клиенте, который поддерживает OAuth по запросу инструмента. Публичный каталог доступен сразу. После входа и согласия пользователя повторите запрос к каталогу, чтобы увидеть также доступные защищённые публикации. Новый пользователь может открыть регистрацию в отдельной вкладке, подтвердить email и вернуться к входу.
+
+Если клиент запускает OAuth по ответу HTTP 401, вызовите `request_login` с аргументом `{"transport_auth":true}`. Параметр запрашивает штатный вход на том же адресе `/mcp`. Без параметра инструмент передаёт запрос входа в метаданных результата MCP для клиентов, которые обрабатывают его на уровне инструмента.
+
+Для входа по одному URL сервер принимает клиентов с Client ID Metadata Documents (CIMD) и Dynamic Client Registration (DCR). Клиент либо передаёт URL публичного HTTPS-документа, либо получает идентификатор при регистрации. Сервер поддерживает публичных клиентов OAuth без клиентского секрета, требует PKCE `S256` и сверяет адрес возврата с документом или регистрацией. Для HTTPS используется точное совпадение адреса. Для HTTP на loopback порт может меняться, но при обмене кода должен совпасть с портом из запроса входа. [Регистрация клиентов MCP](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration)
 
 Для Codex компонент `access` использует копию документа из образа. Копия в `src/codex-client-metadata.json` сверена с документом издателя 2 декабря 2026 года. При подготовке выпуска сверьте JSON с источником и обновите дату проверки. Для OpenCode компонент получает документ по HTTPS, поэтому контейнеру нужен исходящий доступ к `opencode.ai`. При входе компонент сверяет адрес возврата с документом, а при обмене одноразового кода проверяет совпадение полного адреса с портом. [Документ Codex](https://chatgpt.com/oauth/codex/client.json) · [Документ OpenCode](https://opencode.ai/oauth/opencode/client.json) · [ADR 0004](docs/adr/0004-codex-client-metadata.md)
 
 Для `https://api-geodata.hse.ru/mcp` Codex получает подсказку выполнить `codex mcp login api-geodata-hse-ru` в терминале после первого анонимного просмотра каталога и при выборе входа. Если запись подключения называется иначе, используйте её имя в команде.
 
-Для клиента без CIMD используйте предварительно настроенный `client_id` `gis-platform-local` и обратный адрес `http://127.0.0.1:<порт>/callback` на свободном порту выше 1023. В обоих случаях сервер использует OAuth `authorization_code` и PKCE `S256`.
+Для входа из командной строки Codex и OpenCode используйте `codex mcp login <имя>` или `opencode mcp auth <имя>`. Для ручной настройки локального клиента доступен `client_id` `gis-platform-local` с адресом возврата `http://127.0.0.1:<порт>/callback` на свободном порту выше 1023.
+
+##### Совместимость клиентов
+
+Матрица описывает подключение по URL, вход и доступ к личному каталогу. Локальные прогоны подтверждают поведение шлюза. Статус использования конкретного интерфейса указан отдельно в [тикете #107](https://github.com/stepanosokin/gis-platform/issues/107).
+
+| Клиент | Подключение и статус |
+| --- | --- |
+| Codex и OpenCode | CIMD и штатная команда входа. Локальные тесты проверяют вход по документу Codex и обработку документа OpenCode с подменой ответа издателя. |
+| DeepSeek Harness | Настройте удалённый Streamable HTTP и выберите Authorize. Harness документирует DCR. Сквозная проверка в Harness не подтверждена. [Документация Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md#oauth) |
+| DeepSeek mobile | Возможность добавить произвольный удалённый MCP-сервер или использовать подключение Harness в официальном мобильном приложении не подтверждена. [Приложения DeepSeek](https://www.deepseek.com/en/download/) |
+| Claude web, desktop и mobile | Добавьте custom connector по URL. Claude документирует CIMD, DCR и режим входа по запросу. Сквозная проверка в Claude не подтверждена. [Коннекторы Claude](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) |
+| ChatGPT web | Добавьте custom MCP в веб-интерфейсе с доступом к настройке подключения и выберите OAuth. ChatGPT документирует CIMD и DCR. Сквозная проверка в ChatGPT не подтверждена. [Подключение MCP](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) · [Требования OAuth](https://developers.openai.com/plugins/build/auth#client-registration) |
+| ChatGPT mobile и Dot | Добавление custom MCP выполняется через веб. Использование такого подключения в мобильном чате и в Dot проверяется отдельно. [Мобильный клиент](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) · [Плагины Dot](https://learn.chatgpt.com/docs/dots/computers-and-apps) |
+| Devin Desktop с Devin Local | Добавьте URL как Streamable HTTP и выполните штатный вход. Devin Local использует настройки CLI, который документирует DCR. Сквозная проверка не подтверждена. [Devin Local](https://docs.devin.ai/desktop/devin-local/customizations#mcp-servers) · [Devin CLI](https://docs.devin.ai/cli/extensibility/mcp/configuration.md#authentication) |
+| Windsurf Cascade | Укажите URL для Streamable HTTP. OAuth документирован. Фактический способ регистрации и вход здесь требуют проверки. [Настройка Cascade](https://docs.devin.ai/windsurf/plugins/cascade/mcp#adding-a-new-mcp-plugin) |
+| GitHub Copilot в VS Code | VS Code документирует CIMD с локальным или HTTPS-адресом возврата. Проверка в самом Copilot исключена из приёмки. [MCP в VS Code](https://code.visualstudio.com/api/extension-guides/ai/mcp#connected-editor-oauth-integration) |
+| Grok | Добавьте Custom Connector по URL. Документация подтверждает OAuth. Конкретный способ регистрации и использование подключения в мобильном приложении требуют проверки. [Коннекторы Grok](https://docs.grok.com/grok/connectors) · [OAuth в Grok](https://docs.grok.com/grok/connectors/custom-mcp-tunneling) |
 
 Модуль `dist/mcp-oauth-client.js` экспортирует `startMcpAuthorization(resource, redirectUri)`. Передайте канонический URL MCP и адрес локального слушателя. Клиент открывает `authorizationUrl` в браузере и передаёт полный адрес обратного запроса в `exchange(callbackUrl)`. Модуль проверяет `state` и `iss` до обмена кода. Держите адрес обратного запроса, код и токен внутри клиента. Добавляйте `Authorization: Bearer <токен>` в каждый защищённый HTTP-запрос MCP на обеих версиях. Токен действует 15 минут и предназначен для данного `/mcp`.
 

@@ -44,6 +44,7 @@ interface Settings {
   publicationHealth?: Record<string, PublicationHealth>;
   mcpResource?: string;
   mcpRevocation?: boolean;
+  mcpClientRegistration?: boolean;
   registrationEnabled?: boolean;
   webMapPublications?: WebMapPublication[];
 }
@@ -207,6 +208,8 @@ if (settings.mcpResource) {
   mountMcpAuthorization(app, pool, {
     resource: settings.mcpResource, registrationEnabled,
     revocation: settings.mcpRevocation === true,
+    clientRegistration: settings.mcpClientRegistration === true,
+    clientRegistrationKey: authSecret,
     readSession: signInSession,
     readablePublications: async (userId) => {
       const reader = await readPublicationReader(pool, userId, administratorEmails);

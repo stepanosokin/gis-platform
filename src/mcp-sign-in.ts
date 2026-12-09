@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
-import { mcpLoginTool, mcpOpaqueSecretPattern, publicationExchangePath, publicationReaderPath } from './mcp-auth-contract.js';
+import { mcpLoginTool, mcpOpaqueSecretPattern, mcpProtectedResource, mcpReadScope, mcpReadSecurityScheme,
+  publicationExchangePath, publicationReaderPath } from './mcp-auth-contract.js';
 
 const recoveryInstructions =
   'После отмены входа или отказа в разрешении оболочки сообщи, на каком шаге остановился вход, и продолжи публичное чтение. ' +
@@ -14,6 +15,7 @@ const recoveryInstructions =
 
 const requestPrompt =
   `После явного согласия пользователя на вход вызови ${mcpLoginTool} для того же MCP-подключения, если инструмент доступен. ` +
+  'Если клиент запускает OAuth по ответу HTTP 401, передай transport_auth: true. ' +
   `Если ${mcpLoginTool} недоступен, начни штатный вход по указаниям из sign_in_hint.`;
 
 export const signInRequestPrompt = `${requestPrompt} ${recoveryInstructions}`;
@@ -30,7 +32,7 @@ function signInInstructions(resource: URL) {
   const codex = codexCliLoginGuidance(resource) ??
     'В Codex предложи штатное действие входа Authenticate для этой записи.';
   return 'Продолжай только после согласия пользователя, полученного в диалоге. ' +
-    `Используй текущее MCP-подключение. ${codex} ` +
+    `Используй штатный вход OAuth для текущего MCP-подключения. ${codex} ` +
     'В OpenCode Desktop сам запусти штатную операцию mcp auth средствами клиента, в том числе при действующем анонимном подключении. ' +
     'Определи имя записи из текущей конфигурации OpenCode и сравни её канонический URL с resource, включая адрес и путь. ' +
     'Используй проверенный локальный CLI той же установки, профиля и проекта. Передавай имя отдельным аргументом. ' +
@@ -51,11 +53,23 @@ export function signInCatalogGuidance(resource: URL, loginToolAvailable: boolean
 export function registerMcpSignIn(server: McpServer, resource: URL, mcpToken?: string) {
   const signedIn = mcpToken !== undefined;
   const readerUrl = resource.origin + publicationReaderPath;
+  const challengeHeader = `Bearer resource_metadata="${resource.origin + mcpProtectedResource}", scope="${mcpReadScope}", ` +
+    'error="insufficient_scope", error_description="Sign in to GIS Platform to continue"';
+  const inputSchema = z.strictObject({
+    challenge: z.string().regex(mcpOpaqueSecretPattern).optional(),
+    transport_auth: z.boolean().optional().describe('Запросить OAuth через HTTP 401 в клиентах, которые ожидают этот ответ.'),
+  });
   server.registerTool(mcpLoginTool, {
     description: 'Проверить, нужен ли штатный вход в GIS Platform для текущего MCP-подключения. ' +
       'После входа передай challenge S256 от локального клиента чтения, чтобы получить одноразовый код для HTTP API.',
     annotations: { readOnlyHint: !signedIn },
-    inputSchema: z.strictObject({ challenge: z.string().regex(mcpOpaqueSecretPattern).optional() }),
+    _meta: { securitySchemes: [mcpReadSecurityScheme] },
+    inputSchema,
+    scopeChallenge({ authInfo, request }) {
+      if (authInfo) return;
+      const input = inputSchema.safeParse(request.params?.arguments);
+      if (input.success && input.data.transport_auth) return { scopes: [mcpReadScope] };
+    },
   }, async ({ challenge }) => {
     if (challenge && mcpToken) {
       const response = await fetch(new URL(publicationExchangePath, 'http://access:3000'), {
@@ -83,6 +97,10 @@ export function registerMcpSignIn(server: McpServer, resource: URL, mcpToken?: s
       ? 'Клиент уже авторизован. Для чтения через HTTP API подготовь S256 challenge в локальном клиенте ' +
         'по reader_url и вызови request_login с challenge. Храни verifier и токен в клиенте вне диалога.'
       : signInInstructions(resource);
-    return { structuredContent: result, content: [{ type: 'text', text }, { type: 'text', text: JSON.stringify(result) }] };
+    return {
+      ...(!signedIn && { isError: true, _meta: { 'mcp/www_authenticate': [challengeHeader] } }),
+      structuredContent: result,
+      content: [{ type: 'text', text }, { type: 'text', text: JSON.stringify(result) }],
+    };
   });
 }

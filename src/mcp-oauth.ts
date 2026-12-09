@@ -1,28 +1,38 @@
 import express, { type Express, type Request, type Response } from 'express';
 import type { Pool } from 'pg';
+import { z } from 'zod';
 import { accountPagePolicy, loginForm, page as mcpPage } from './account-pages.js';
-import { isPublicationApiToken, mcpAuthorizationMetadata, mcpAuthorizePath, mcpBearerToken, mcpIdentityPath,
+import { isPublicationApiToken, mcpAuthorizationMetadata, mcpAuthorizePath, mcpBearerToken, mcpClientRegistrationPath, mcpIdentityPath,
   mcpOpaqueSecretPattern, mcpProtectedResource, mcpReadScope, mcpRevokePath, mcpTokenPath, publicationApiGrant,
   publicationApiPath, publicationApiScope, publicationExchangePath } from './mcp-auth-contract.js';
-import { createMcpClientMetadata, isMcpClientId } from './mcp-client-metadata.js';
+import { createMcpClientMetadata, isMcpClientId, mcpCallbackKey } from './mcp-client-metadata.js';
+import { mcpClientRegistrations } from './mcp-client-registration.js';
 import { issueMcpCode, issuePublicationExchange, mcpSecretHash, readMcpToken, redeemMcpCode, redeemPublicationExchange,
   revokeMcpGrant, rotateMcpTokens } from './mcp-oauth-store.js';
 import { escapeHtml } from './platform-navigation.js';
 
 const field = (value: unknown) => typeof value === 'string' ? value : '';
+const registrationSchema = z.object({
+  client_name: z.string().trim().min(1).max(128).optional(),
+  redirect_uris: z.array(z.string().max(1024)).min(1).max(4),
+  grant_types: z.array(z.enum(['authorization_code', 'refresh_token'])).max(2)
+    .refine(types => types.includes('authorization_code')).default(['authorization_code']),
+  response_types: z.tuple([z.literal('code')]).default(['code']),
+  token_endpoint_auth_method: z.literal('none').default('none'),
+});
 
 function authorizationRedirect(redirectUri: string, origin: string, state: string, result: Record<string, string>) {
-  const redirect = new URL(redirectUri);
-  for (const [name, value] of Object.entries({ ...result, iss: origin, ...(state && { state }) })) {
-    redirect.searchParams.set(name, value);
-  }
-  return redirect.href;
+  const response = new URLSearchParams({ ...result, iss: origin, ...(state && { state }) });
+  const separator = redirectUri.includes('?') ? '&' : '?';
+  return redirectUri + separator + response;
 }
 
 interface AuthorizationSettings {
   resource: string;
   registrationEnabled: boolean;
   revocation: boolean;
+  clientRegistration?: boolean;
+  clientRegistrationKey?: string;
   readSession(req: Request): Promise<{ userId: string; sessionId: string } | undefined>;
   readablePublications(userId: string): Promise<string[]>;
 }
@@ -32,10 +42,13 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
   const { origin } = new URL(resource);
   const publicationResource = origin + publicationApiPath;
   const clients = createMcpClientMetadata();
+  const registrations = settings.clientRegistrationKey && mcpClientRegistrations(settings.clientRegistrationKey, resource);
+  const canRegister = settings.clientRegistration && Boolean(registrations);
   const metadata = {
     issuer: origin,
     authorization_endpoint: origin + mcpAuthorizePath,
     token_endpoint: origin + mcpTokenPath,
+    ...(canRegister && { registration_endpoint: origin + mcpClientRegistrationPath }),
     ...(settings.revocation && {
       revocation_endpoint: origin + mcpRevokePath,
       revocation_endpoint_auth_methods_supported: ['none'],
@@ -47,12 +60,31 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
     code_challenge_methods_supported: ['S256'],
     authorization_response_iss_parameter_supported: true,
     client_id_metadata_document_supported: true,
-    scopes_supported: [mcpReadScope, publicationApiScope],
+    scopes_supported: [mcpReadScope],
   };
   app.get(mcpAuthorizationMetadata, (_req, res) => res.json(metadata));
   app.get(mcpProtectedResource, (_req, res) => res.json({
     resource, authorization_servers: [origin], scopes_supported: [mcpReadScope], bearer_methods_supported: ['header'],
   }));
+
+  if (canRegister && registrations) {
+    const registrationJson = express.json({ limit: '8kb' });
+    app.post(mcpClientRegistrationPath, (req, res, next) => {
+      res.set('Cache-Control', 'no-store');
+      registrationJson(req, res, (error?: { status?: number }) => {
+        if (error) return res.status(error.status === 413 ? 413 : 400).json({ error: 'invalid_client_metadata' });
+        next();
+      });
+    }, (req, res) => {
+      const parsed = registrationSchema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ error: 'invalid_client_metadata' });
+      const redirects = parsed.data.redirect_uris.map(mcpCallbackKey).filter(uri => uri !== undefined);
+      if (redirects.length !== parsed.data.redirect_uris.length) return res.status(400).json({ error: 'invalid_redirect_uri' });
+      const clientId = registrations.issue(redirects, parsed.data.grant_types.includes('refresh_token'));
+      if (!clientId) return res.status(400).json({ error: 'invalid_client_metadata' });
+      res.status(201).json({ client_id: clientId, ...parsed.data });
+    });
+  }
 
   const form = express.urlencoded({ extended: false, limit: '8kb', parameterLimit: 16 });
   async function authorize(req: Request, res: Response) {
@@ -60,7 +92,10 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
     const clientId = field(input?.client_id);
     const redirect = field(input?.redirect_uri);
     try {
-      if (!await clients.allowsRedirect(clientId, redirect)) {
+      const registration = registrations ? registrations.read(clientId) : undefined;
+      const callback = registration && mcpCallbackKey(redirect);
+      const allowed = registration ? !!callback && registration.redirectUris.includes(callback) : await clients.allowsRedirect(clientId, redirect);
+      if (!allowed) {
         return res.status(400).send(mcpPage('Invalid OAuth client or callback', '<p>Start again in your MCP client.</p>'));
       }
     } catch {
@@ -68,14 +103,20 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
     }
     const state = field(input?.state);
     const finish = (result: Record<string, string>) => res.redirect(303, authorizationRedirect(redirect, origin, state, result));
+    const callback = new URL(redirect);
+    const invalidRequest = (error: string) => callback.protocol === 'https:'
+      ? res.status(400).send(mcpPage('Invalid OAuth request', '<p>Start again in your MCP client.</p>'))
+      : finish({ error });
     const challenge = field(input?.code_challenge);
     if (state.length > 512 || (input?.state !== undefined && typeof input.state !== 'string')) {
       return res.status(400).send(mcpPage('Invalid OAuth state', '<p>Start again in your MCP client.</p>'));
     }
-    if (input?.response_type !== 'code') return finish({ error: 'unsupported_response_type' });
-    if (input.resource !== resource) return finish({ error: 'invalid_target' });
-    if (input.scope !== undefined && input.scope !== mcpReadScope) return finish({ error: 'invalid_scope' });
-    if (input.code_challenge_method !== 'S256' || !mcpOpaqueSecretPattern.test(challenge)) return finish({ error: 'invalid_request' });
+    if (input?.response_type !== 'code') return invalidRequest('unsupported_response_type');
+    if (input.resource !== resource) return invalidRequest('invalid_target');
+    if (input.scope !== undefined && input.scope !== mcpReadScope) return invalidRequest('invalid_scope');
+    if (input.code_challenge_method !== 'S256' || !mcpOpaqueSecretPattern.test(challenge)) {
+      return invalidRequest('invalid_request');
+    }
     const params = { client_id: clientId, redirect_uri: redirect, response_type: 'code', resource,
       code_challenge_method: 'S256', code_challenge: challenge, scope: mcpReadScope, state };
     const session = await settings.readSession(req);
@@ -89,18 +130,20 @@ export function mountMcpAuthorization(app: Express, pool: Pool, settings: Author
       const fields = Object.entries(params).map(([name, value]) =>
         `<input type="hidden" name="${name}" value="${escapeHtml(value)}">`).join('');
       // Browsers apply form-action to redirects from a submitted form.
-      res.set('Content-Security-Policy', accountPagePolicy(new URL(redirect).origin));
+      res.set('Content-Security-Policy', accountPagePolicy(callback.origin));
       // Keep Origin on the same-origin form POST. The callback gets no Referer.
       res.set('Referrer-Policy', 'same-origin');
       return res.send(mcpPage('Authorize GIS Platform MCP',
         `<p>Your MCP client can browse the catalog and read publications currently available to your account,
 including publications you gain access to later. You can also allow it to read through the publication HTTP API.</p>
+<p>After authorization you will return to <code>${escapeHtml(callback.origin)}</code>.</p>
 <form method="post" action="${mcpAuthorizePath}">${fields}
 <button name="decision" value="allow_publications">Authorize catalog and HTTP API</button>
 <button name="decision" value="allow">Authorize MCP only</button><button name="decision" value="deny">Deny</button></form>`));
     }
     const publicationConsent = input?.decision === 'allow_publications';
-    if (!session || (input?.decision !== 'allow' && !publicationConsent)) return finish({ error: 'access_denied' });
+    if (!session) return invalidRequest('access_denied');
+    if (input?.decision !== 'allow' && !publicationConsent) return finish({ error: 'access_denied' });
     const code = await issueMcpCode(pool, session, { clientId, resource, redirect, challenge }, publicationConsent);
     return finish(code ? { code } : { error: 'access_denied' });
   }
@@ -130,13 +173,19 @@ including publications you gain access to later. You can also allow it to read t
     const publication = input.grant_type === publicationApiGrant;
     if (input.resource !== (publication ? publicationResource : resource)) return error('invalid_target');
     const clientId = field(input.client_id);
-    if (!isMcpClientId(clientId)) return error('invalid_client');
+    const registration = registrations ? registrations.read(clientId) : undefined;
+    if (!registration && !isMcpClientId(clientId)) return error('invalid_client');
+    if (req.get('Authorization') || input.client_secret !== undefined || input.client_assertion !== undefined) {
+      return error('invalid_client');
+    }
+    if (registration?.refresh === false && input.grant_type === 'refresh_token') return error('unauthorized_client');
     const scope = publication ? publicationApiScope : mcpReadScope;
     if (input.scope !== undefined && input.scope !== scope) return error('invalid_scope');
     const pair = publication ? await exchangePublication(input, clientId) :
       input.grant_type === 'refresh_token' ? await refresh(input.refresh_token, clientId) : await exchange(input, clientId);
     if (!pair) return error('invalid_grant');
-    res.set('Cache-Control', 'no-store').set('Pragma', 'no-cache').json({ ...pair, scope });
+    const tokens = registration?.refresh === false ? { ...pair, refresh_token: undefined } : pair;
+    res.set('Cache-Control', 'no-store').set('Pragma', 'no-cache').json({ ...tokens, scope });
   });
 
   async function refresh(token: unknown, clientId: string) {
@@ -167,7 +216,9 @@ including publications you gain access to later. You can also allow it to read t
       return res.status(400).json({ error: 'invalid_request' });
     }
     const clientId = field(input.client_id);
-    if (!isMcpClientId(clientId)) return res.status(400).json({ error: 'invalid_client' });
+    if (!isMcpClientId(clientId) && !(registrations && registrations.read(clientId))) {
+      return res.status(400).json({ error: 'invalid_client' });
+    }
     if (mcpOpaqueSecretPattern.test(input.token) || isPublicationApiToken(input.token)) {
       await revokeMcpGrant(pool, input.token, clientId, resource);
     }

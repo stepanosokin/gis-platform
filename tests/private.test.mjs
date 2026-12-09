@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { once } from 'node:events';
+import dns from 'node:dns';
+import { EventEmitter, once } from 'node:events';
 import { access, readFile, rename, writeFile } from 'node:fs/promises';
 import { createServer, get } from 'node:http';
+import https from 'node:https';
 import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
 import { json } from 'node:stream/consumers';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
@@ -72,6 +75,57 @@ async function mcpConsent(cookie) {
   assert.equal(accepted.status, 303);
   return flow.exchange(accepted.headers.get('Location'));
 }
+
+test('MCP OAuth dynamically registers a client and binds its authorization to the registered callback', async () => {
+  const discovery = await (await request('/.well-known/oauth-authorization-server')).json();
+  assert.equal(discovery.registration_endpoint, `${gateway}/api/auth/oauth/register`);
+  const redirect = 'https://connector.example.test/oauth/callback';
+  const registerClient = (redirect_uri) => request(discovery.registration_endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ client_name: 'Catalog connector', redirect_uris: [redirect_uri],
+      grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'],
+      token_endpoint_auth_method: 'none' }),
+  });
+  const invalid = await registerClient('http://connector.example.test/oauth/callback');
+  assert.equal(invalid.status, 400);
+  assert.equal((await invalid.json()).error, 'invalid_redirect_uri');
+  const registered = await registerClient(redirect);
+  assert.equal(registered.status, 201);
+  const client = await registered.json();
+  assert.ok(client.client_id);
+  assert.deepEqual(client.redirect_uris, [redirect]);
+  const second = await registerClient(redirect);
+  assert.equal(second.status, 201);
+  const otherClient = await second.json();
+  assert.notEqual(otherClient.client_id, client.client_id);
+
+  const email = 'dynamic-mcp@example.test';
+  await register(email, password);
+  const cookie = await signIn(email, password);
+  const verifier = randomBytes(32).toString('base64url');
+  const resource = `${gateway}/mcp`;
+  const url = new URL(discovery.authorization_endpoint);
+  url.search = new URLSearchParams({ client_id: client.client_id, redirect_uri: redirect, response_type: 'code',
+    resource, code_challenge_method: 'S256', code_challenge: createHash('sha256').update(verifier).digest('base64url') });
+  const wrongCallback = await authorizeMcp(url, cookie, { redirect_uri: redirect + '/other' });
+  assert.equal(wrongCallback.status, 400);
+  assert.equal(wrongCallback.headers.get('Location'), null);
+  const approved = await authorizeMcp(url, cookie);
+  assert.equal(approved.status, 303);
+  const returned = new URL(approved.headers.get('Location'));
+  assert.equal(returned.searchParams.get('iss'), gateway);
+  const exchange = (clientId) => request(discovery.token_endpoint, { method: 'POST', body: new URLSearchParams({
+    client_id: clientId, redirect_uri: redirect, resource, grant_type: 'authorization_code',
+    code: returned.searchParams.get('code'), code_verifier: verifier,
+  }) });
+  const wrongClient = await exchange(otherClient.client_id);
+  assert.equal(wrongClient.status, 400);
+  assert.equal((await wrongClient.json()).error, 'invalid_grant');
+  const approvedClient = await exchange(client.client_id);
+  assert.equal(approvedClient.status, 200);
+  await assertMcpStatus((await approvedClient.json()).access_token, 200);
+});
 
 test('MCP OAuth grants separate publication API access after explicit browser consent', async () => {
   const email = 'publication-exchange@example.test';
@@ -274,6 +328,14 @@ async function assertMcpStatus(token, status, publication) {
   }
 }
 
+function metadataResponse(onResponse, document, headers = {}) {
+  const response = Readable.from([Buffer.from(JSON.stringify(document))]);
+  response.statusCode = 200;
+  response.headers = { 'content-type': 'application/json', ...headers };
+  onResponse(response);
+  return response;
+}
+
 test('MCP OAuth validates the identity and callback policy in each CIMD document', async (t) => {
   const app = express();
   const server = app.listen(0, '127.0.0.1');
@@ -284,33 +346,32 @@ test('MCP OAuth validates the identity and callback policy in each CIMD document
   mountMcpAuthorization(app, undefined, { resource, secret: 'unused', registrationEnabled: false, revocation: false,
     readSession: async () => undefined,
   });
-  const fetchHttp = globalThis.fetch;
   const metadata = (id, redirects) => ({ client_id: id, client_name: 'Local test client',
     token_endpoint_auth_method: 'none', redirect_uris: redirects });
-  const load = t.mock.method(globalThis, 'fetch', async () => Response.json(
+  const load = t.mock.method(https, 'get', (_url, _options, onResponse) => metadataResponse(onResponse,
     metadata(codexMetadata, ['http://127.0.0.1/mcp/oauth/callback'])));
   async function check(id, redirect, status, title) {
     const url = new URL('/account/oauth/authorize', origin);
     url.search = new URLSearchParams({ client_id: id, redirect_uri: redirect, response_type: 'code', resource,
       code_challenge_method: 'S256', code_challenge: 'A'.repeat(43) });
-    const response = await fetchHttp(url, { redirect: 'manual' });
+    const response = await fetch(url, { redirect: 'manual' });
     assert.equal(response.status, status);
     assert.equal(response.headers.get('Location'), null);
     assert.ok((await response.text()).includes(title));
   }
-  await check('https://example.test/unknown', callback, 400, 'Invalid OAuth client or callback');
+  await check('https://127.0.0.1/unknown', callback, 400, 'Invalid OAuth client or callback');
   assert.equal(load.mock.callCount(), 0);
   await check(codexMetadata, callback, 200, 'Sign in to authorize MCP');
   await check(codexMetadata, 'http://localhost:55002/callback', 200, 'Sign in to authorize MCP');
   await check(codexMetadata, 'http://127.0.0.1:55003/mcp/oauth/callback', 400, 'Invalid OAuth client or callback');
   assert.equal(load.mock.callCount(), 0);
   await check(openCodeMetadata, 'http://127.0.0.1:55003/mcp/oauth/callback', 503, 'MCP client metadata is unavailable');
-  load.mock.mockImplementation(async () => Response.json(
+  load.mock.mockImplementation((_url, _options, onResponse) => metadataResponse(onResponse,
     metadata(openCodeMetadata, ['http://127.0.0.1/mcp/oauth/callback', 'not-a-uri'])));
   await check(openCodeMetadata, 'http://127.0.0.1:55003/mcp/oauth/callback', 503, 'MCP client metadata is unavailable');
-  load.mock.mockImplementation(async () => Response.json(
+  load.mock.mockImplementation((_url, _options, onResponse) => metadataResponse(onResponse,
     metadata(openCodeMetadata, ['http://127.0.0.1/mcp/oauth/callback']),
-    { headers: { 'Cache-Control': 'max-age=300' } }));
+    { 'cache-control': 'max-age=300' }));
   await check(openCodeMetadata, 'http://127.0.0.1:55003/mcp/oauth/callback', 200, 'Sign in to authorize MCP');
   await check(openCodeMetadata, 'http://127.0.0.1:55004/mcp/oauth/callback', 200, 'Sign in to authorize MCP');
   assert.equal(load.mock.callCount(), 3);
@@ -349,7 +410,7 @@ test('MCP OAuth accepts documented callback ports and binds grants to the CIMD c
       [clientId, 'http://127.0.0.1:51839/unknown'],
       [clientId, 'http://127.0.0.1:51839/callback#fragment'],
       [clientId, 'https://example.test/callback'],
-      ['https://example.test/client.json', redirect],
+      ['https://127.0.0.1/client.json', redirect],
     ]) {
       const invalid = await authorizeMcp(url, cookie, { client_id, redirect_uri });
       assert.equal(invalid.status, 400);
@@ -395,6 +456,56 @@ test('MCP OAuth accepts documented callback ports and binds grants to the CIMD c
     assert.equal((await revoke(clientId)).status, 200);
     await assertMcpStatus(renewed.access_token, 401);
   }
+});
+
+test('MCP OAuth accepts a public CIMD client with an exact HTTPS callback', async (t) => {
+  const app = express();
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const resource = `${origin}/mcp`;
+  mountMcpAuthorization(app, undefined, { resource, registrationEnabled: false, revocation: false,
+    readSession: async () => undefined,
+  });
+  const clientId = 'https://connector.example.test/client.json';
+  const internalClientId = 'https://internal.example.test/client.json';
+  const redirect = 'https://connector.example.test/oauth/callback';
+  t.mock.method(dns, 'lookup', (hostname, _options, callback) => {
+    const addresses = [{ address: '93.184.215.14', family: 4 }];
+    if (hostname === 'internal.example.test') addresses.push({ address: '127.0.0.1', family: 4 });
+    callback(null, addresses);
+  });
+  const load = t.mock.method(https, 'get', (url, options, onResponse) => {
+    const request = new EventEmitter();
+    queueMicrotask(() => options.lookup(url.hostname, { all: true }, error => {
+      if (error) return request.emit('error', error);
+      const document = { client_id: url.href, client_name: 'Catalog connector', redirect_uris: [redirect],
+        token_endpoint_auth_method: 'private_key_jwt', token_endpoint_auth_methods_supported: ['none', 'private_key_jwt'] };
+      return metadataResponse(onResponse, document, { 'cache-control': 'max-age=300' });
+    }));
+    return request;
+  });
+  function authorize(id, redirectUri) {
+    const url = new URL('/account/oauth/authorize', origin);
+    url.search = new URLSearchParams({ client_id: id, redirect_uri: redirectUri, response_type: 'code', resource,
+      code_challenge_method: 'S256', code_challenge: 'A'.repeat(43) });
+    return fetch(url, { redirect: 'manual' });
+  }
+  const accepted = await authorize(clientId, redirect);
+  assert.equal(accepted.status, 200);
+  assert.match(await accepted.text(), /Sign in to authorize MCP/);
+  for (const [id, callback] of [[clientId, redirect + '/other'], ['https://127.0.0.1/client.json', redirect]]) {
+    const rejected = await authorize(id, callback);
+    assert.equal(rejected.status, 400);
+    assert.equal(rejected.headers.get('Location'), null);
+    await rejected.body?.cancel();
+  }
+  const rejectedDns = await authorize(internalClientId, redirect);
+  assert.equal(rejectedDns.status, 503);
+  assert.equal(rejectedDns.headers.get('Location'), null);
+  await rejectedDns.body?.cancel();
+  assert.equal(load.mock.callCount(), 2);
 });
 
 test('MCP OAuth rotates the pair and revokes the grant when a spent refresh token is presented', async () => {
@@ -642,8 +753,26 @@ test('MCP OAuth lets a reader continue publicly after cancellation and reauthori
 });
 
 test('MCP OAuth lets a browser-confirmed user read with current permissions on both versions', async () => {
+  const login = { name: 'request_login', arguments: { transport_auth: true } };
+  const loginRequests = [
+    () => mcpRequest(gateway, 'tools/call', { id: 401, version: mcpVersion, params: login }),
+    () => modernMcpRequest(gateway, 'tools/call', { params: login }),
+  ];
+  for (const send of loginRequests) {
+    const response = await send();
+    assert.equal(response.status, 401);
+    assert.match(response.headers.get('WWW-Authenticate'), /^Bearer /);
+    assert.ok(response.headers.get('WWW-Authenticate').includes(
+      `resource_metadata="${gateway}/.well-known/oauth-protected-resource/mcp"`));
+    await response.body?.cancel();
+  }
   const anonymousClients = [await connectMcp(gateway), connectModernMcp(gateway)];
   for (const mcp of anonymousClients) {
+    const { tools } = await mcp('tools/list');
+    const oauth = { type: 'oauth2', scopes: ['mcp:read'] };
+    assert.deepEqual(tools.find(tool => tool.name === 'list_publications')._meta?.securitySchemes,
+      [{ type: 'noauth' }, oauth]);
+    assert.deepEqual(tools.find(tool => tool.name === 'request_login')._meta?.securitySchemes, [oauth]);
     const catalog = await mcp('tools/call', { name: 'list_publications' });
     assert.match(catalog.structuredContent.sign_in_hint, /после выбора.*зарегистрироваться/i);
     assert.ok(catalog.structuredContent.sign_in_hint.includes(`${gateway}/account/register`));
@@ -651,6 +780,11 @@ test('MCP OAuth lets a browser-confirmed user read with current permissions on b
     assert.ok(catalog.structuredContent.sign_in_hint.includes(`${gateway}/account/profile`));
     assert.match(catalog.structuredContent.sign_in_hint, /входит в браузере под новой подтверждённой учётной записью/);
     const request = await mcp('tools/call', { name: 'request_login' });
+    assert.equal(request.isError, true);
+    const [challenge] = request._meta['mcp/www_authenticate'];
+    assert.ok(challenge.startsWith('Bearer '));
+    assert.ok(challenge.includes(`resource_metadata="${gateway}/.well-known/oauth-protected-resource/mcp"`));
+    assert.ok(challenge.includes('scope="mcp:read"'));
     assert.deepEqual(request.structuredContent, {
       status: 'sign_in_required',
       resource: `${gateway}/mcp`,
@@ -708,7 +842,7 @@ test('MCP OAuth lets a browser-confirmed user read with current permissions on b
   const catalog = async (mcp) => (await mcp('tools/call', { name: 'list_publications' })).structuredContent;
   const ids = ({ publications }) => publications.map(({ id }) => id);
   for (const mcp of clients) {
-    const request = await mcp('tools/call', { name: 'request_login' });
+    const request = await mcp('tools/call', login);
     assert.deepEqual(request.structuredContent, {
       status: 'signed_in',
       resource: `${gateway}/mcp`,

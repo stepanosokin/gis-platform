@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { protocolOpenApiUrl } from './config.js';
+import { mcpOptionalReadSecurity } from './mcp-auth-contract.js';
 import type { McpConfiguration } from './mcp-config.js';
 
 function accountChoices(registrationEnabled: boolean) {
@@ -60,8 +61,8 @@ function readCursor(cursor: string) {
 }
 
 export function registerCatalogTools(server: McpServer, publications: McpConfiguration['publications'],
-  { signInGuidance, catalogLoginGuidance, registrationUrl }: {
-    signInGuidance?: string; catalogLoginGuidance?: string; registrationUrl?: string;
+  { signInGuidance, catalogLoginGuidance, registrationUrl, supportsSignIn }: {
+    signInGuidance?: string; catalogLoginGuidance?: string; registrationUrl?: string; supportsSignIn: boolean;
   }) {
   const registrationGuidance = registrationUrl
     ? `После выбора «Зарегистрироваться» предложи открыть ${registrationUrl} в браузере, создать учётную запись ` +
@@ -84,6 +85,7 @@ export function registerCatalogTools(server: McpServer, publications: McpConfigu
       'Если результат содержит sign_in_hint, при первом анонимном просмотре в диалоге покажи приглашение ' +
       'вместе со списком, в том числе пустым. После выбора анонимного режима предлагай вход только по явной просьбе.',
     annotations: { readOnlyHint: true },
+    _meta: supportsSignIn ? mcpOptionalReadSecurity : undefined,
     inputSchema: filters.extend({
       cursor: z.string().min(1).regex(/^[A-Za-z0-9_-]+$/)
         .describe('next_cursor предыдущей страницы. Передавайте без других аргументов.').optional(),
@@ -122,6 +124,7 @@ export function registerCatalogTools(server: McpServer, publications: McpConfigu
   server.registerTool('describe_publication', {
     description: 'Получить описание публикации, её адрес и ссылку на OpenAPI протокола.',
     annotations: { readOnlyHint: true },
+    _meta: supportsSignIn ? mcpOptionalReadSecurity : undefined,
     inputSchema: z.object({ publication_id: z.string().min(1) }),
   }, ({ publication_id }) => {
     const publication = publications.find(({ id }) => id === publication_id);

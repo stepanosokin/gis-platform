@@ -29,7 +29,7 @@ import { hasMcp, mcpLoopbackBinds, mcpPublications, mcpUrl,
   type McpConfiguration } from './mcp-config.js';
 import { supportsWebMap, webMapAssets, webMapConsentPath, webMapDescriptor, webMapDescriptorPath, webMapDevicePath, webMapPath,
   webMapTokenPath } from './web-map-contract.js';
-import { mcpAuthorizationMetadata, mcpAuthorizePath, mcpIdentityHeader, mcpProtectedResource,
+import { mcpAuthorizationMetadata, mcpAuthorizePath, mcpClientRegistrationPath, mcpIdentityHeader, mcpProtectedResource,
   mcpRevokePath, mcpTokenPath, publicationReaderPath } from './mcp-auth-contract.js';
 import { builtInProviderId, builtInProviderRoot, hasGeoJson, hasProtocolMetadata, managedProviderRuns, needsMetadataService, pinnedImage,
   postgisConnectionsForProvider, postgisSecretName, postgisSource,
@@ -442,14 +442,14 @@ ${webMapAccess}${webMapProtected}
 ` : '';
   const oauth = config.auth && mcpHost ? `
 	@mcpOAuth {
-		path ${mcpAuthorizationMetadata} ${mcpProtectedResource} ${mcpAuthorizePath} ${mcpTokenPath} ${mcpRevokePath}${mcpHost}
+		path ${mcpAuthorizationMetadata} ${mcpProtectedResource} ${mcpAuthorizePath} ${mcpTokenPath} ${mcpRevokePath} ${mcpClientRegistrationPath}${mcpHost}
 	}
 	handle @mcpOAuth {
 		reverse_proxy access:3000 {
 			import gis_public_headers
 		}
 	}
-	@mcpOAuthOtherHost path ${mcpAuthorizePath} ${mcpTokenPath} ${mcpRevokePath}
+	@mcpOAuthOtherHost path ${mcpAuthorizePath} ${mcpTokenPath} ${mcpRevokePath} ${mcpClientRegistrationPath}
 	handle @mcpOAuthOtherHost {
 		respond 404
 	}
@@ -963,7 +963,7 @@ export async function prepareFeaturesStack({ config, directory: revisionDirector
       origin: new URL(config.publicUrl).origin, featuresRoot: new URL(config.publicUrl).pathname,
       production: auth.mode === 'production', smtp,
       registrationEnabled: auth.registration_enabled, mcpResource: mcpResource ?? undefined,
-      ...(mcpResource && { mcpRevocation: true, webMapPublications: mcpPublications(config)
+      ...(mcpResource && { mcpRevocation: true, mcpClientRegistration: true, webMapPublications: mcpPublications(config)
         .filter(({ protocol, access }) => supportsWebMap(protocol) && access !== 'public').map(webMapDescriptor) }),
       landing,
       publications: Object.fromEntries(publicationEntries(config).map(([id, { access }]) => [id, access])),

@@ -2,6 +2,7 @@ import { fileURLToPath } from 'node:url';
 import type { McpServer } from '@modelcontextprotocol/server';
 import type { Express } from 'express';
 import { z } from 'zod';
+import { mcpOptionalReadSecurity } from './mcp-auth-contract.js';
 import type { McpConfiguration } from './mcp-config.js';
 import { readRuntimeSettings, webMapPublications } from './mcp-runtime.js';
 import { publicationIdPattern, webMapAssets, webMapDescriptor, webMapDescriptorPath, webMapPath,
@@ -13,11 +14,13 @@ const view = z.strictObject({
   zoom: z.number().min(0).max(24).default(1),
 });
 
-export function registerWebMapTemplate(server: McpServer, publications: McpConfiguration['publications'], gateway: string) {
+export function registerWebMapTemplate(server: McpServer, publications: McpConfiguration['publications'], gateway: string,
+  supportsSignIn: boolean) {
   server.registerTool(webMapTemplateTool, {
     description: 'Подготовить официальный HTML-шаблон GIS Platform для доступных вам публикаций Features, Maps, Tiles, MVT и DGGS. ' +
       'Сохраните текст результата в файл .html и откройте его в Chrome.',
     annotations: { readOnlyHint: true },
+    _meta: supportsSignIn ? mcpOptionalReadSecurity : undefined,
     inputSchema: view,
   }, (options) => {
     if (options.publication_ids.some((id) => !publications.some((publication) => publication.id === id))) {
