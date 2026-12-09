@@ -2,7 +2,12 @@ import { z } from 'zod';
 import { mcpLocalClient } from './mcp-auth-contract.js';
 import { fetchMcpClientMetadata, mcpClientMetadataUrl } from './mcp-client-metadata-http.js';
 
-const codexMetadataUrl = 'https://chatgpt.com/oauth/codex/client.json';
+const bundledDocuments = new Map<string, () => Promise<{ default: unknown }>>([
+  ['https://chatgpt.com/oauth/codex/client.json',
+    () => import('./codex-client-metadata.json', { with: { type: 'json' } })],
+  ['https://chatgpt.com/oauth/client.json',
+    () => import('./chatgpt-client-metadata.json', { with: { type: 'json' } })],
+]);
 const maximumDocumentBytes = 16_384;
 const maximumCachedClients = 128;
 const loopbackPattern = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::([1-9][0-9]{0,4}))?(\/[^\s\\?#]*)$/;
@@ -123,8 +128,9 @@ export function createMcpClientMetadata() {
       const callback = mcpCallbackKey(redirect);
       const metadataUrl = mcpClientMetadataUrl(clientId);
       if (!callback || !metadataUrl) return false;
-      if (clientId === codexMetadataUrl) {
-        const { default: document } = await import('./codex-client-metadata.json', { with: { type: 'json' } });
+      const readBundledDocument = bundledDocuments.get(clientId);
+      if (readBundledDocument) {
+        const { default: document } = await readBundledDocument();
         return documentedRedirects(document, clientId).has(callback);
       }
       return (await readRedirects(clientId, metadataUrl)).has(callback);

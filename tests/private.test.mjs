@@ -377,12 +377,32 @@ test('MCP OAuth validates the identity and callback policy in each CIMD document
   assert.equal(load.mock.callCount(), 3);
 });
 
-test('MCP OAuth accepts documented callback ports and binds grants to the CIMD client', async (t) => {
+function blockChatGptMetadataHost(t) {
   const hosts = compose('exec', '-T', 'access', 'cat', '/etc/hosts');
   const setHosts = (contents) => compose('exec', '-T', 'access', 'node', '-e',
     "require('node:fs').writeFileSync('/etc/hosts', process.argv[1])", contents);
   setHosts(`${hosts}\n127.0.0.1 chatgpt.com\n`);
   t.after(() => setHosts(`${hosts}\n`));
+}
+
+test('MCP OAuth opens ChatGPT sign-in when its metadata host is unavailable', async (t) => {
+  blockChatGptMetadataHost(t);
+  const url = new URL('/account/oauth/authorize', gateway);
+  const redirect = 'https://chatgpt.com/connector_platform_oauth_redirect';
+  url.search = new URLSearchParams({ client_id: 'https://chatgpt.com/oauth/client.json', redirect_uri: redirect,
+    response_type: 'code', resource: `${gateway}/mcp`, code_challenge_method: 'S256', code_challenge: 'A'.repeat(43) });
+  const accepted = await request(url, { redirect: 'manual' });
+  assert.equal(accepted.status, 200);
+  assert.match(await accepted.text(), /Sign in to authorize MCP/);
+
+  url.searchParams.set('redirect_uri', redirect + '/other');
+  const rejected = await request(url, { redirect: 'manual' });
+  assert.equal(rejected.status, 400);
+  assert.equal(rejected.headers.get('Location'), null);
+});
+
+test('MCP OAuth accepts documented callback ports and binds grants to the CIMD client', async (t) => {
+  blockChatGptMetadataHost(t);
 
   const email = 'mcp-cimd@example.test';
   await register(email, password);
